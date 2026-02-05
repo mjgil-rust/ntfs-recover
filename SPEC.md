@@ -20,12 +20,13 @@ directory tree, and extracting file data.
 
 ## Architecture Overview
 
-The tool operates in three phases:
+The tool operates in four phases:
 
 ```
 Phase 1: SCAN      — Raw scan disk for MFT records (FILE signatures)
 Phase 2: REBUILD   — Parse records, reconstruct directory tree
 Phase 3: EXTRACT   — Read file data using data runs, write to output
+Phase 4: REPAIR    — Reconstruct $MFT data runs and patch record 0
 ```
 
 Each phase can be saved/loaded independently so the expensive scan doesn't need
@@ -230,6 +231,92 @@ directory, preserving the reconstructed directory structure.
 - Support path patterns: `--pattern "*/Documents/*"`
 - Support size filters: `--min-size 1K --max-size 1G`
 - Support directory-only listing without extraction: `--list-only`
+
+---
+
+## Phase 4: MFT Repair
+
+### Goal
+Reconstruct the corrupted data run list in `$MFT` record 0, making the volume
+mountable again without requiring file-by-file extraction.
+
+### Background: How NTFS Stores the MFT
+
+The MFT is itself a file (record 0). Its `$DATA` attribute is non-resident and
+contains a run-length encoded list of cluster extents describing where all MFT
+records are stored on disk. When this run list is corrupted, the NTFS driver
+cannot locate any MFT records and the volume is unmountable.
+
+For large volumes (millions of files), the MFT's `$DATA` run list may not fit
+in a single 1024-byte record. NTFS handles this with an `$ATTRIBUTE_LIST`
+attribute in record 0 that points to extension records (e.g., record 15) which
+hold additional `$DATA` extents covering higher VCN ranges. Record 0 covers
+VCN 0 through some boundary, and the extension covers the rest.
+
+### Reconstruction Algorithm
+
+1. **Group scanned records into fragments.** Each contiguous range of MFT
+   record numbers that maps to a contiguous range of disk clusters forms one
+   fragment. Records are deduplicated by MFT record number (highest sequence
+   number wins), extension records are excluded.
+
+2. **Determine the VCN boundary.** Parse record 0's `$DATA` attribute header
+   to read `end_vcn`. This tells us which VCN range belongs to record 0 vs.
+   extension records. Only fragments within this range are included.
+
+3. **Encode data runs.** Convert fragments to NTFS run-length encoding. Each
+   run uses delta-encoded signed cluster offsets relative to the previous run.
+   Both lengths and offsets must use enough bytes to prevent sign-extension
+   of the most significant byte (NTFS decoders sign-extend from the MSB).
+
+4. **Patch in-place.** Read the existing record 0 from disk, apply fixup
+   removal, locate the unnamed `$DATA` attribute, replace only the data run
+   bytes within it, zero remaining space, re-apply fixup, and write back.
+   All other attributes are preserved untouched.
+
+### Critical Encoding Detail: Sign Extension
+
+NTFS data run encoding uses a byte-count header to specify how many bytes
+encode each length and offset value. The NTFS driver (and ntfs-3g's
+`ntfs_mapping_pairs_decompress`) sign-extends both values from the MSB:
+
+```c
+for (deltaxcn = (s8)buf[b--]; b; b--)
+    deltaxcn = (deltaxcn << 8) + buf[b];
+```
+
+This means a cluster count of 45,669 (`0xB265`) encoded as 2 bytes (`65 B2`)
+would be interpreted as -19,867 because `0xB2` has bit 7 set. The encoder
+must use 3 bytes (`65 B2 00`) to keep the sign bit clear. The same applies
+to run lengths and LCN offsets — both must use `min_bytes_signed()` semantics
+even though lengths are logically unsigned.
+
+### Repair Workflow
+
+```bash
+# 1. Scan the disk (if not already done)
+sudo rust-ntfs-recover scan /dev/nvme1n1p1
+
+# 2. Dry run to verify
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct --dry-run
+
+# 3. Apply the repair
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct \
+    --backup /safe/mft_backup.bin
+
+# 4. Fix the mirror and journal
+sudo ntfsfix /dev/nvme1n1p1
+
+# 5. Mount read-only to verify
+sudo mount -t ntfs-3g -o ro /dev/nvme1n1p1 /mnt/recovered
+```
+
+### Restoring from Backup
+
+```bash
+# Record 0 is at byte offset 0x4000 (cluster 4 * 4096 for typical geometry)
+sudo dd if=mft_backup.bin of=/dev/nvme1n1p1 bs=1024 seek=16 conv=notrunc
+```
 
 ---
 
