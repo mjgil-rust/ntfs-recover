@@ -133,13 +133,18 @@ pub fn encode_data_runs(runs: &[DataRun]) -> Vec<u8> {
     buf
 }
 
-/// Minimum bytes needed to represent an unsigned value.
+/// Minimum bytes needed to represent an unsigned value in NTFS data run encoding.
+///
+/// NTFS decoders (including ntfs-3g) sign-extend from the MSB when decoding
+/// run lengths. So we must ensure the high bit of the most-significant byte
+/// is 0 (positive). This means we need space for one extra "sign bit".
 fn min_bytes_unsigned(value: u64) -> usize {
     if value == 0 {
         return 1;
     }
     let bits = 64 - value.leading_zeros() as usize;
-    (bits + 7) / 8
+    // +1 for the sign bit that must be 0.
+    (bits + 1 + 7) / 8
 }
 
 /// Minimum bytes needed to represent a signed value.
