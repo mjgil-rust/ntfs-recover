@@ -8,13 +8,15 @@ When an NTFS volume's MFT is corrupted — both the primary `$MFT` and its mirro
 
 ## How It Works
 
-Recovery happens in three phases:
+Recovery happens in four phases:
 
 1. **Scan** — Reads the entire raw disk at every 1024-byte boundary looking for `FILE` signatures. Validates each candidate record, applies fixup arrays, and saves results to a resumable `.rntfs` index file.
 
 2. **Rebuild** — Parses the `$FILE_NAME` and `$DATA` attributes from every found record. Reconstructs the full directory tree by following parent references. Handles duplicate records, orphaned files, extension records for large/fragmented files, and circular references.
 
 3. **Extract** — Reads file data from the raw disk using decoded data runs (or copies resident data directly from the MFT record for small files). Writes everything to an output directory preserving the original folder structure.
+
+4. **Repair** — Rewrites MFT record 0 with correct data runs derived from the scan's fragment map. This fixes the root cause — once the `$MFT`'s own data run list is valid again, the volume becomes mountable and standard tools like `chkdsk` or `ntfsfix` can handle everything else.
 
 Each phase saves its state so the expensive scan doesn't need to be repeated. Scanning is resumable — if interrupted, it picks up where it left off.
 
@@ -68,6 +70,28 @@ sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --no-dirs
 sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --include-deleted
 ```
 
+### Repair the MFT (make volume mountable again)
+
+```bash
+# Dry run first — see exactly what would be written
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --dry-run
+
+# Repair the $MFT (backs up original record 0 automatically)
+sudo rust-ntfs-recover repair /dev/nvme1n1p1
+
+# Also fix the $MFTMirr
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --fix-mirror
+
+# Custom backup path
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --backup ./mft_backup.bin
+```
+
+After repair, try mounting:
+```bash
+sudo ntfsfix /dev/nvme1n1p1
+sudo mount -t ntfs-3g /dev/nvme1n1p1 /mnt/recovered
+```
+
 ### Works with disk images too
 
 ```bash
@@ -84,6 +108,7 @@ Commands:
   scan        Scan disk for MFT records
   list        List found files (requires prior scan)
   extract     Extract files to output directory
+  repair      Repair $MFT record 0 using scan results
 
 Global Options:
   -s, --scan-file <FILE>         Save/load scan results [default: ./scan.rntfs]
@@ -100,11 +125,16 @@ Extract Options:
       --no-dirs                  Flatten output directory structure
       --include-deleted          Include deleted file records
       --dry-run                  Show what would be extracted
+
+Repair Options:
+      --dry-run                  Show what would be written without modifying disk
+      --backup <PATH>            Custom path for record 0 backup
+      --fix-mirror               Also repair $MFTMirr
 ```
 
 ## Architecture
 
-~2,900 lines of Rust across four modules and a custom NTFS parser:
+~3,500 lines of Rust across five modules and a custom NTFS parser:
 
 ```
 src/
@@ -112,6 +142,7 @@ src/
 ├── scanner.rs           Phase 1 — raw disk scan with parallel chunk processing
 ├── rebuilder.rs         Phase 2 — MFT record parsing and directory tree reconstruction
 ├── extractor.rs         Phase 3 — file data extraction using data runs
+├── repairer.rs          Phase 4 — MFT record 0 reconstruction and disk write
 ├── types.rs             Shared data structures (ScannedRecord, FileEntry, DirectoryTree)
 └── parser/
     ├── boot_sector.rs   NTFS boot sector / BPB parsing (cluster size detection)
@@ -119,7 +150,7 @@ src/
     ├── fixup.rs         Update sequence array (fixup) application
     ├── attributes.rs    Attribute header iteration (resident + non-resident)
     ├── filename.rs      $FILE_NAME attribute parsing (0x30)
-    ├── data_runs.rs     Data run decoding (run-length encoded cluster maps)
+    ├── data_runs.rs     Data run decoding and encoding (run-length encoded cluster maps)
     ├── standard_info.rs $STANDARD_INFORMATION parsing (timestamps)
     ├── attribute_list.rs $ATTRIBUTE_LIST parsing (extension records)
     └── error.rs         ParseError type and bounds-checked read helpers
