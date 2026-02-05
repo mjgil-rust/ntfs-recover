@@ -1,0 +1,109 @@
+# Source Repositories for Reference
+# ==================================
+# Organized by relevance to the rust-ntfs-recover project.
+
+# ============================================================
+# TIER 1: Directly useful — use as primary references
+# ============================================================
+
+# Rust NTFS crate — full NTFS parser in Rust, includes MFT record parsing,
+# attribute parsing, data run decoding, directory traversal. 4.9K SLoC.
+# This is the most important reference. Consider using as a dependency.
+# License: MIT/Apache-2.0
+https://github.com/ColinFinck/ntfs
+
+# Rust NTFS undelete tool — small Rust tool that recovers deleted files
+# from NTFS. Directly relevant architecture and approach.
+https://github.com/NikolaMilosa/ntfs-undelete
+
+# Rust NTFS/exFAT file recovery — another small Rust recovery tool.
+# Parses MFT, follows data runs, writes recovered files.
+https://github.com/sorainnosia/rsundelete
+
+# Python ntfsrecover — 308-line single-file NTFS recovery tool.
+# Dead simple, no dependencies. We already tested this on our drive.
+# Good reference for the minimal viable approach.
+https://github.com/nneonneo/ntfsrecover
+
+# ============================================================
+# TIER 2: Valuable for NTFS structure understanding and algorithms
+# ============================================================
+
+# RecuperaBit — Python forensic filesystem reconstruction tool.
+# Specifically designed for damaged NTFS. Scans for MFT records,
+# reconstructs directory tree. Closest to what we're building.
+# Has MSc thesis describing the algorithms in detail.
+# License: GPLv3
+https://github.com/Lazza/RecuperaBit
+
+# ntfsheurecovery — C-based NTFS heuristic recovery tool.
+# Uses sqlite for state, iterative recovery process.
+# Most sophisticated open-source NTFS recovery tool.
+# Handles metadata reconstruction from multiple sources.
+# License: ISC
+https://github.com/rsa9000/ntfsheurecovery
+
+# ntfstool — C++ forensics tool for NTFS. Full parser including
+# MFT, VBR, MBR, VSS, BitLocker, USN journal, LogFile, INDX.
+# Excellent reference for NTFS structure details.
+https://github.com/thewhiteninja/ntfstool
+
+# python-ntfs — Python library for NTFS analysis. MFT parsing,
+# INDX parsing, attribute parsing, data run decoding.
+# Well-structured code, good for understanding NTFS internals.
+https://github.com/williballenthin/python-ntfs
+
+# ============================================================
+# TIER 3: MFT parsing and analysis tools
+# ============================================================
+
+# analyzeMFT — Python MFT parser. Extracts metadata from MFT files,
+# outputs CSV/JSON. Handles corrupted entries. Good test reference.
+https://github.com/rowingdude/analyzeMFT
+
+# libfsntfs — C library by libyal for NTFS forensic analysis.
+# Extremely well-documented NTFS format specification in the repo.
+# Essential reading: documentation/New Technologies File System (NTFS).asciidoc
+https://github.com/libyal/libfsntfs
+
+# The Sleuth Kit — industry-standard forensics toolkit.
+# NTFS implementation in tsk/fs/ntfs*.c. Reference for edge cases.
+https://github.com/sleuthkit/sleuthkit
+
+# MFTECmd — C# MFT parser by Eric Zimmerman (forensics expert).
+# Handles all MFT attribute types, very thorough.
+https://github.com/EricZimmerman/MFTECmd
+
+# ============================================================
+# TIER 4: Rust crates to use as dependencies
+# ============================================================
+
+# ntfs crate (same as Tier 1, listed here for dependency reference)
+# cargo add ntfs
+https://crates.io/crates/ntfs
+
+# memmap2 — memory-mapped I/O
+https://github.com/RazrFalcon/memmap2-rs
+
+# nom — binary parser combinator (alternative approach to manual parsing)
+https://github.com/rust-bakery/nom
+
+# binrw — declarative binary reader/writer
+https://github.com/jam1garner/binrw
+
+# ============================================================
+# TIER 5: Documentation and specifications
+# ============================================================
+
+# NTFS documentation (comprehensive, community-maintained)
+https://flatcap.github.io/linux-ntfs/ntfs/
+
+# libfsntfs NTFS format documentation (very detailed)
+https://github.com/libyal/libfsntfs/blob/main/documentation/New%20Technologies%20File%20System%20(NTFS).asciidoc
+
+# NTFS technical reference (PDF)
+http://dubeyko.com/development/FileSystems/NTFS/ntfsdoc.pdf
+
+# ntfs-3g source — the Linux NTFS driver. Authoritative for
+# how NTFS structures are parsed in practice.
+https://github.com/tuxera/ntfs-3g
