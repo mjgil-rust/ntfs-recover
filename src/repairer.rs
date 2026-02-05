@@ -76,13 +76,15 @@ pub fn repair_mft(
     let encoded_runs = encode_data_runs(&data_runs);
     info!("  Encoded data runs: {} bytes", encoded_runs.len());
 
-    // Build the new MFT record 0.
-    let record = build_mft_record_0(
-        &boot,
+    // Patch the existing record 0: read from disk, replace only the data
+    // runs in the $DATA attribute, preserve everything else ($ATTRIBUTE_LIST,
+    // $BITMAP, $FILE_NAME, etc.), then re-apply fixups.
+    let record = patch_record_data_runs(
+        device_path,
+        scan.mft_start_offset,
         scan.mft_record_size,
+        &boot,
         &encoded_runs,
-        total_mft_bytes,
-        total_clusters * scan.cluster_size as u64,
     )?;
 
     // Print summary.
@@ -147,6 +149,7 @@ pub fn repair_mft(
     // Write the new record 0.
     write_record(device_path, scan.mft_start_offset, &record)?;
     println!("Wrote repaired MFT record 0 at offset {:#x}", scan.mft_start_offset);
+    println!("  (patched data runs only, preserved all other attributes)");
 
     // Optionally fix $MFTMirr.
     if opts.fix_mirror {
@@ -451,6 +454,137 @@ fn fragments_to_data_runs(fragments: &[MftFragment]) -> Vec<DataRun> {
             is_sparse: false,
         })
         .collect()
+}
+
+/// Patch an existing MFT record's $DATA data runs in-place.
+///
+/// Reads the record from disk, removes the fixup, finds the unnamed $DATA
+/// attribute, replaces its data runs with the new ones, re-applies fixup,
+/// and returns the patched record ready to write.
+///
+/// This preserves all other attributes ($ATTRIBUTE_LIST, $BITMAP, $FILE_NAME,
+/// $STANDARD_INFORMATION) — only the data runs within $DATA are changed.
+fn patch_record_data_runs(
+    device_path: &Path,
+    record_offset: u64,
+    record_size: u32,
+    boot: &BootSector,
+    new_runs: &[u8],
+) -> Result<Vec<u8>> {
+    let rs = record_size as usize;
+    let sector_size = boot.bytes_per_sector as usize;
+    let num_sectors = rs / sector_size;
+
+    // Read the existing record from disk.
+    let mut device = File::open(device_path).context("open device for reading record")?;
+    device.seek(SeekFrom::Start(record_offset))?;
+    let mut buf = vec![0u8; rs];
+    device.read_exact(&mut buf).context("read existing MFT record")?;
+
+    if &buf[0..4] != b"FILE" {
+        bail!("Record at offset {:#x} does not have FILE signature", record_offset);
+    }
+
+    // Remove fixup array (restore original sector-end bytes).
+    let usa_offset = u16::from_le_bytes([buf[0x04], buf[0x05]]) as usize;
+    let _usa_size = u16::from_le_bytes([buf[0x06], buf[0x07]]) as usize;
+    let usa_sig = u16::from_le_bytes([buf[usa_offset], buf[usa_offset + 1]]);
+
+    for i in 0..num_sectors {
+        let sector_end = (i + 1) * sector_size - 2;
+        let entry_offset = usa_offset + 2 + i * 2;
+        let original = u16::from_le_bytes([buf[entry_offset], buf[entry_offset + 1]]);
+        // Verify the sector-end word matches the USA signature.
+        let found = u16::from_le_bytes([buf[sector_end], buf[sector_end + 1]]);
+        if found != usa_sig {
+            warn!(
+                "Fixup mismatch at sector {}: found {:#06x}, expected {:#06x}",
+                i, found, usa_sig
+            );
+        }
+        buf[sector_end] = original.to_le_bytes()[0];
+        buf[sector_end + 1] = original.to_le_bytes()[1];
+    }
+
+    // Walk attributes to find the unnamed $DATA (0x80).
+    let first_attr = u16::from_le_bytes([buf[0x14], buf[0x15]]) as usize;
+    let mut pos = first_attr;
+    let mut data_attr_pos: Option<usize> = None;
+
+    while pos + 8 < rs {
+        let attr_type = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        if attr_type == 0xFFFF_FFFF {
+            break;
+        }
+        let attr_len = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
+        if attr_len == 0 || attr_len > rs {
+            break;
+        }
+        let non_resident = buf[pos + 0x08];
+        let name_length = buf[pos + 0x09];
+
+        if attr_type == 0x80 && non_resident == 1 && name_length == 0 {
+            data_attr_pos = Some(pos);
+            break;
+        }
+        pos += attr_len;
+    }
+
+    let data_pos = data_attr_pos.context(
+        "Could not find unnamed non-resident $DATA attribute in existing record",
+    )?;
+
+    let data_attr_len = u32::from_le_bytes([
+        buf[data_pos + 4], buf[data_pos + 5], buf[data_pos + 6], buf[data_pos + 7],
+    ]) as usize;
+    let runs_offset = u16::from_le_bytes([buf[data_pos + 0x20], buf[data_pos + 0x21]]) as usize;
+    let runs_start = data_pos + runs_offset;
+    let runs_space = data_attr_len - runs_offset;
+
+    info!(
+        "  $DATA attribute at {:#x}, len={}, runs at {:#x}, space={} bytes",
+        data_pos, data_attr_len, runs_start, runs_space
+    );
+
+    if new_runs.len() > runs_space {
+        bail!(
+            "New data runs ({} bytes) don't fit in existing $DATA attribute ({} bytes available). \
+             Would need to restructure the record.",
+            new_runs.len(),
+            runs_space
+        );
+    }
+
+    // Zero out the old runs area, then write the new runs.
+    for b in &mut buf[runs_start..runs_start + runs_space] {
+        *b = 0;
+    }
+    buf[runs_start..runs_start + new_runs.len()].copy_from_slice(new_runs);
+
+    info!(
+        "  Patched {} bytes of data runs (zeroed {} bytes of padding)",
+        new_runs.len(),
+        runs_space - new_runs.len()
+    );
+
+    // Re-apply fixup array.
+    // Generate a new USA signature (increment old one, avoid 0x0000 and 0xFFFF).
+    let new_sig = if usa_sig == 0xFFFE { 0x0001 } else { usa_sig.wrapping_add(1) };
+    buf[usa_offset] = new_sig.to_le_bytes()[0];
+    buf[usa_offset + 1] = new_sig.to_le_bytes()[1];
+
+    for i in 0..num_sectors {
+        let sector_end = (i + 1) * sector_size - 2;
+        let entry_offset = usa_offset + 2 + i * 2;
+        // Save current bytes into USA entry.
+        buf[entry_offset] = buf[sector_end];
+        buf[entry_offset + 1] = buf[sector_end + 1];
+        // Replace with signature.
+        buf[sector_end] = new_sig.to_le_bytes()[0];
+        buf[sector_end + 1] = new_sig.to_le_bytes()[1];
+    }
+
+    Ok(buf)
 }
 
 /// Build a complete MFT record 0 ($MFT) with the given data runs.
