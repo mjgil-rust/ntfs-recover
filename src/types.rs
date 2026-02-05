@@ -87,6 +87,8 @@ pub struct ScanResult {
     pub cluster_size: u32,
     /// MFT record size (typically 1024).
     pub mft_record_size: u32,
+    /// MFT start byte offset on disk (from boot sector).
+    pub mft_start_offset: u64,
     /// All found records.
     pub records: Vec<ScannedRecord>,
 }
