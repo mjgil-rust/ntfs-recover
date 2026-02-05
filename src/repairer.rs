@@ -1,20 +1,22 @@
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use log::info;
+use log::{info, warn};
 
 use crate::parser::boot_sector::BootSector;
 use crate::parser::data_runs::{encode_data_runs, DataRun};
 use crate::scanner::read_boot_sector;
-use crate::types::{MftFragment, ScanResult};
+use crate::types::{MftFragment, ScanResult, ScannedRecord};
 
 /// Options for the repair command.
 pub struct RepairOptions {
     pub dry_run: bool,
     pub backup_path: Option<String>,
     pub fix_mirror: bool,
+    pub fit_record: bool,
 }
 
 /// Phase 4: Repair the $MFT by writing a new record 0 with correct data runs
@@ -162,6 +164,281 @@ pub fn repair_mft(
     println!("  sudo mount -t ntfs-3g {} /mnt/recovered", device_path.display());
 
     Ok(())
+}
+
+// ── Fragment reconstruction from brute-force scan ───────────────────────
+
+/// Reconstruct the complete MFT fragment map from all scanned records.
+///
+/// For every record, delta = disk_offset - (mft_record_number × record_size)
+/// is constant for all records within the same physical MFT extent.
+/// We group by delta, then find contiguous logical ranges within each group.
+pub fn reconstruct_fragments(
+    records: &[ScannedRecord],
+    cluster_size: u32,
+    record_size: u32,
+    max_record: Option<u64>,
+) -> Vec<MftFragment> {
+    let rpc = cluster_size as u64 / record_size as u64;
+    let rs = record_size as u64;
+    let cs = cluster_size as u64;
+
+    let max_desc = max_record.map(|m| format!(" (capped to record {})", m)).unwrap_or_default();
+    info!("Reconstructing fragment map from {} scanned records{}...", records.len(), max_desc);
+
+    // Step 1: Deduplicate by mft_record_number. Keep highest sequence number.
+    // Skip extension records (base_record != 0).
+    // If max_record is set, skip records beyond that limit.
+    let mut best: HashMap<u64, (u64, u16)> = HashMap::new();
+    let mut skipped_ext = 0u64;
+    let mut skipped_range = 0u64;
+    for rec in records {
+        if rec.base_record != 0 {
+            skipped_ext += 1;
+            continue;
+        }
+        if let Some(max) = max_record {
+            if rec.mft_record_number > max {
+                skipped_range += 1;
+                continue;
+            }
+        }
+        let entry = best
+            .entry(rec.mft_record_number)
+            .or_insert((rec.disk_offset, rec.sequence_number));
+        if rec.sequence_number > entry.1 {
+            *entry = (rec.disk_offset, rec.sequence_number);
+        }
+    }
+    if skipped_range > 0 {
+        info!("  {} records beyond max_record limit (in extension records)", skipped_range);
+    }
+    info!(
+        "  {} unique base records ({} extension records skipped)",
+        best.len(),
+        skipped_ext
+    );
+
+    // Step 2: Compute delta = disk_offset - mft_num * record_size.
+    // Group by delta.
+    let mut delta_groups: HashMap<i64, Vec<u64>> = HashMap::new();
+    for (&mft_num, &(disk_offset, _)) in &best {
+        let delta = disk_offset as i64 - (mft_num as i64 * rs as i64);
+        delta_groups.entry(delta).or_default().push(mft_num);
+    }
+    info!("  {} distinct delta groups", delta_groups.len());
+
+    // Step 3: Each delta group = one fragment. All records within a delta
+    // group share the same physical-to-logical mapping. Gaps are just records
+    // that were overwritten or not found during scanning, not extent boundaries.
+    let mut fragments: Vec<MftFragment> = Vec::new();
+
+    for (delta, mft_nums) in &delta_groups {
+        let first = *mft_nums.iter().min().unwrap();
+        let last = *mft_nums.iter().max().unwrap();
+        if let Some(frag) = make_fragment(*delta, first, last, cs, rs, rpc) {
+            fragments.push(frag);
+        }
+    }
+
+    // Step 4: Filter tiny fragments (< 4 clusters = 16 records). These are
+    // likely stale records from a previous MFT layout that coincidentally
+    // have their own delta.
+    let before = fragments.len();
+    fragments.retain(|f| f.cluster_count >= 4);
+    let dropped = before - fragments.len();
+    if dropped > 0 {
+        info!("  Dropped {} tiny fragments (< 4 clusters, likely stale)", dropped);
+    }
+
+    // Sort by logical_start.
+    fragments.sort_by_key(|f| f.logical_start);
+
+    // Step 5: Cap fragments to max_record if set.
+    if let Some(max) = max_record {
+        let max_logical_end = max + 1;
+        for frag in &mut fragments {
+            let frag_end = frag.logical_start + frag.cluster_count * rpc;
+            if frag_end > max_logical_end {
+                let new_count = (max_logical_end.saturating_sub(frag.logical_start) + rpc - 1) / rpc;
+                if new_count == 0 {
+                    frag.cluster_count = 0; // will be filtered
+                } else {
+                    frag.cluster_count = new_count;
+                }
+            }
+        }
+        fragments.retain(|f| f.cluster_count > 0);
+    }
+
+    // Step 6: Merge overlapping or adjacent fragments with the same physical layout.
+    let merged = merge_adjacent_fragments(&fragments, rpc);
+
+    let total_clusters: u64 = merged.iter().map(|f| f.cluster_count).sum();
+    let total_records = total_clusters * rpc;
+    info!(
+        "  Reconstructed: {} fragments, {} clusters, {} records",
+        merged.len(),
+        total_clusters,
+        total_records
+    );
+
+    merged
+}
+
+/// Create an MftFragment from a delta group's contiguous run.
+fn make_fragment(
+    delta: i64,
+    first_mft: u64,
+    last_mft: u64,
+    cluster_size: u64,
+    record_size: u64,
+    rpc: u64,
+) -> Option<MftFragment> {
+    // Align to cluster boundaries.
+    let logical_start = first_mft - (first_mft % rpc);
+    let logical_end_exclusive = ((last_mft / rpc) + 1) * rpc;
+    let cluster_count = (logical_end_exclusive - logical_start) / rpc;
+
+    // Compute cluster_start from delta.
+    let disk_offset_start = delta + (logical_start as i64 * record_size as i64);
+    if disk_offset_start < 0 {
+        return None;
+    }
+    let cluster_start = disk_offset_start as u64 / cluster_size;
+
+    // Sanity: cluster_start should be cluster-aligned.
+    if (disk_offset_start as u64) % cluster_size != 0 {
+        warn!(
+            "Fragment at logical {} has non-aligned disk offset {:#x}",
+            logical_start, disk_offset_start
+        );
+        return None;
+    }
+
+    Some(MftFragment {
+        logical_start,
+        cluster_start,
+        cluster_count,
+    })
+}
+
+/// Merge adjacent fragments that are contiguous both logically and physically.
+fn merge_adjacent_fragments(fragments: &[MftFragment], rpc: u64) -> Vec<MftFragment> {
+    if fragments.is_empty() {
+        return Vec::new();
+    }
+
+    let mut merged: Vec<MftFragment> = Vec::new();
+    merged.push(fragments[0].clone());
+
+    for frag in &fragments[1..] {
+        let last = merged.last_mut().unwrap();
+        let last_logical_end = last.logical_start + last.cluster_count * rpc;
+        let last_cluster_end = last.cluster_start + last.cluster_count;
+
+        if frag.logical_start == last_logical_end && frag.cluster_start == last_cluster_end {
+            // Contiguous — merge.
+            last.cluster_count += frag.cluster_count;
+        } else if frag.logical_start < last_logical_end {
+            // Overlapping — take the longer one (skip the overlap).
+            let frag_logical_end = frag.logical_start + frag.cluster_count * rpc;
+            if frag_logical_end > last_logical_end {
+                // frag extends beyond last — adjust and append.
+                let overlap_clusters =
+                    (last_logical_end - frag.logical_start) / rpc;
+                if frag.cluster_count > overlap_clusters {
+                    merged.push(MftFragment {
+                        logical_start: last_logical_end,
+                        cluster_start: frag.cluster_start + overlap_clusters,
+                        cluster_count: frag.cluster_count - overlap_clusters,
+                    });
+                }
+            }
+            // else: completely contained, skip.
+        } else {
+            // Gap — just append.
+            merged.push(frag.clone());
+        }
+    }
+
+    merged
+}
+
+/// Print a comparison between two fragment maps.
+pub fn print_fragment_comparison(
+    label_a: &str,
+    frags_a: &[MftFragment],
+    label_b: &str,
+    frags_b: &[MftFragment],
+    cluster_size: u32,
+    record_size: u32,
+) {
+    let rpc = cluster_size as u64 / record_size as u64;
+    let clusters_a: u64 = frags_a.iter().map(|f| f.cluster_count).sum();
+    let clusters_b: u64 = frags_b.iter().map(|f| f.cluster_count).sum();
+    let records_a = clusters_a * rpc;
+    let records_b = clusters_b * rpc;
+
+    println!("\n=== Fragment Map Comparison ===");
+    println!(
+        "  {:<28} {:>5} fragments, {:>10} clusters, {:>10} records",
+        format!("{}:", label_a),
+        frags_a.len(),
+        clusters_a,
+        records_a
+    );
+    println!(
+        "  {:<28} {:>5} fragments, {:>10} clusters, {:>10} records",
+        format!("{}:", label_b),
+        frags_b.len(),
+        clusters_b,
+        records_b
+    );
+
+    if clusters_b > clusters_a {
+        let diff = clusters_b - clusters_a;
+        let diff_recs = diff * rpc;
+        println!(
+            "  {:<28} {:>5} fragments, {:>10} clusters, {:>10} records  (+{:.1}%)",
+            "Difference:",
+            frags_b.len() as i64 - frags_a.len() as i64,
+            diff,
+            diff_recs,
+            diff as f64 / clusters_a as f64 * 100.0
+        );
+    } else if clusters_a > clusters_b {
+        let diff = clusters_a - clusters_b;
+        let diff_recs = diff * rpc;
+        println!(
+            "  {} has {} more clusters ({} records)",
+            label_a, diff, diff_recs
+        );
+    } else {
+        println!("  Maps are identical in size.");
+    }
+
+    // Show fragments unique to B (the reconstructed map).
+    println!("\n  {} fragment map:", label_b);
+    for (i, frag) in frags_b.iter().enumerate() {
+        let rec_count = frag.cluster_count * rpc;
+        let in_a = frags_a.iter().any(|a| {
+            a.logical_start == frag.logical_start
+                && a.cluster_start == frag.cluster_start
+                && a.cluster_count == frag.cluster_count
+        });
+        let marker = if in_a { "  " } else { "+ " };
+        println!(
+            "  {}[{:3}] records {:>8}-{:<8} → clusters {:>10}-{:<10} ({} records)",
+            marker,
+            i,
+            frag.logical_start,
+            frag.logical_start + rec_count - 1,
+            frag.cluster_start,
+            frag.cluster_start + frag.cluster_count - 1,
+            rec_count
+        );
+    }
 }
 
 /// Convert MftFragments to DataRuns suitable for encoding.
@@ -317,8 +594,8 @@ fn build_mft_record_0(
         if pos + data_attr_len_padded + 4 > rs {
             bail!(
                 "MFT record too small to fit data runs. Need {} bytes, \
-                 record is {} bytes. The MFT has too many fragments ({}) \
-                 to fit in a single record.",
+                 record is {} bytes. Data runs are {} bytes. \
+                 Use repair with --fit-record to auto-trim fragments.",
                 pos + data_attr_len_padded + 4,
                 rs,
                 encoded_runs.len()
