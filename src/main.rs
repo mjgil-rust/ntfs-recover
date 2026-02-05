@@ -141,8 +141,12 @@ fn main() -> Result<()> {
             let device_path = PathBuf::from(&device);
             info!("Starting scan of {}", device_path.display());
 
-            let result = scanner::scan_device(&device_path, cli.cluster_size, cli.threads)?;
-            scanner::save_scan(&result, &cli.scan_file)?;
+            let result = scanner::scan_device(
+                &device_path,
+                &cli.scan_file,
+                cli.cluster_size,
+                cli.threads,
+            )?;
 
             println!(
                 "\nScan complete: {} MFT records found. Saved to {}",
@@ -205,10 +209,12 @@ fn main() -> Result<()> {
                 scanner::load_scan(&cli.scan_file)?
             } else {
                 info!("No existing scan found, scanning {}...", device_path.display());
-                let result =
-                    scanner::scan_device(&device_path, cli.cluster_size, cli.threads)?;
-                scanner::save_scan(&result, &cli.scan_file)?;
-                result
+                scanner::scan_device(
+                    &device_path,
+                    &cli.scan_file,
+                    cli.cluster_size,
+                    cli.threads,
+                )?
             };
 
             // Rebuild tree.
