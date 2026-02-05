@@ -5,6 +5,8 @@ mod parser;
 #[allow(dead_code)]
 mod rebuilder;
 #[allow(dead_code)]
+mod repairer;
+#[allow(dead_code)]
 mod scanner;
 #[allow(dead_code)]
 mod types;
@@ -17,6 +19,7 @@ use glob::Pattern;
 use log::info;
 
 use extractor::{parse_size, ExtractOptions};
+use repairer::RepairOptions;
 
 #[derive(Parser)]
 #[command(
@@ -118,6 +121,25 @@ enum Commands {
         /// Show what would be extracted without writing.
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Repair the $MFT by rewriting record 0 with correct data runs from the scan.
+    Repair {
+        /// Path to raw device or disk image.
+        #[arg(value_name = "DEVICE_OR_IMAGE")]
+        device: String,
+
+        /// Show what would be written without modifying the disk.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Path to save backup of original record 0.
+        #[arg(long)]
+        backup: Option<String>,
+
+        /// Also repair $MFTMirr (mirror of first 4 MFT records).
+        #[arg(long)]
+        fix_mirror: bool,
     },
 }
 
@@ -237,6 +259,51 @@ fn main() -> Result<()> {
             };
 
             extractor::extract_files(&device_path, &tree, scan.cluster_size, &opts)?;
+        }
+
+        Commands::Repair {
+            device,
+            dry_run,
+            backup,
+            fix_mirror,
+        } => {
+            let device_path = PathBuf::from(&device);
+
+            // Load existing scan.
+            let scan = scanner::load_scan(&cli.scan_file)
+                .context("No scan file found. Run 'scan' first.")?;
+
+            info!(
+                "Loaded scan: {} records, {} MFT fragments",
+                scan.records.len(),
+                scan.mft_fragments.len()
+            );
+
+            let opts = RepairOptions {
+                dry_run,
+                backup_path: backup,
+                fix_mirror,
+            };
+
+            if !dry_run {
+                // Safety confirmation.
+                eprintln!(
+                    "\n⚠️  WARNING: This will overwrite MFT record 0 on {}.",
+                    device_path.display()
+                );
+                eprintln!("   The original record will be backed up first.");
+                eprintln!("   Make sure you have a full disk image backup before proceeding.");
+                eprint!("\n   Type 'yes' to continue: ");
+
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                if input.trim() != "yes" {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+
+            repairer::repair_mft(&device_path, &scan, &opts)?;
         }
     }
 

@@ -99,6 +99,80 @@ pub fn decode_data_runs(buf: &[u8]) -> Result<Vec<DataRun>, ParseError> {
     Ok(runs)
 }
 
+/// Encode data runs into NTFS run-length encoding format.
+///
+/// This is the inverse of `decode_data_runs`. Each run is encoded as:
+///   - Header byte: high nibble = bytes for offset (signed, relative), low nibble = bytes for length
+///   - Length bytes (little-endian, unsigned)
+///   - Offset bytes (little-endian, signed, relative to previous run's absolute offset)
+///   - Terminated by 0x00
+pub fn encode_data_runs(runs: &[DataRun]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut prev_offset: i64 = 0;
+
+    for run in runs {
+        if run.is_sparse {
+            // Sparse run: length only, no offset bytes (high nibble = 0).
+            let len_bytes = min_bytes_unsigned(run.cluster_count);
+            buf.push(len_bytes as u8);
+            push_uint_le(&mut buf, run.cluster_count, len_bytes);
+        } else {
+            let rel_offset = run.cluster_offset as i64 - prev_offset;
+            prev_offset = run.cluster_offset as i64;
+
+            let len_bytes = min_bytes_unsigned(run.cluster_count);
+            let off_bytes = min_bytes_signed(rel_offset);
+
+            buf.push(((off_bytes as u8) << 4) | (len_bytes as u8));
+            push_uint_le(&mut buf, run.cluster_count, len_bytes);
+            push_int_le(&mut buf, rel_offset, off_bytes);
+        }
+    }
+
+    buf.push(0x00); // terminator
+    buf
+}
+
+/// Minimum bytes needed to represent an unsigned value.
+fn min_bytes_unsigned(value: u64) -> usize {
+    if value == 0 {
+        return 1;
+    }
+    let bits = 64 - value.leading_zeros() as usize;
+    (bits + 7) / 8
+}
+
+/// Minimum bytes needed to represent a signed value.
+fn min_bytes_signed(value: i64) -> usize {
+    if value == 0 {
+        return 1;
+    }
+    if value > 0 {
+        let bits = 64 - value.leading_zeros() as usize;
+        // Need one extra bit for the sign bit to be 0.
+        (bits + 1 + 7) / 8
+    } else {
+        // For negative: count leading ones, the rest are significant.
+        let bits = 64 - value.leading_ones() as usize;
+        (bits + 1 + 7) / 8
+    }
+}
+
+/// Push an unsigned integer as `n` little-endian bytes.
+fn push_uint_le(buf: &mut Vec<u8>, value: u64, n: usize) {
+    for i in 0..n {
+        buf.push((value >> (i * 8)) as u8);
+    }
+}
+
+/// Push a signed integer as `n` little-endian bytes.
+fn push_int_le(buf: &mut Vec<u8>, value: i64, n: usize) {
+    let raw = value as u64;
+    for i in 0..n {
+        buf.push((raw >> (i * 8)) as u8);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +224,78 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].cluster_offset, 100);
         assert_eq!(runs[1].cluster_offset, 90);
+    }
+
+    #[test]
+    fn test_encode_single_run() {
+        let runs = vec![DataRun {
+            cluster_offset: 10,
+            cluster_count: 4,
+            is_sparse: false,
+        }];
+        let encoded = encode_data_runs(&runs);
+        let decoded = decode_data_runs(&encoded).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].cluster_offset, 10);
+        assert_eq!(decoded[0].cluster_count, 4);
+        assert!(!decoded[0].is_sparse);
+    }
+
+    #[test]
+    fn test_encode_multiple_runs() {
+        let runs = vec![
+            DataRun { cluster_offset: 256, cluster_count: 5, is_sparse: false },
+            DataRun { cluster_offset: 266, cluster_count: 3, is_sparse: false },
+        ];
+        let encoded = encode_data_runs(&runs);
+        let decoded = decode_data_runs(&encoded).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].cluster_offset, 256);
+        assert_eq!(decoded[0].cluster_count, 5);
+        assert_eq!(decoded[1].cluster_offset, 266);
+        assert_eq!(decoded[1].cluster_count, 3);
+    }
+
+    #[test]
+    fn test_encode_negative_relative_offset() {
+        let runs = vec![
+            DataRun { cluster_offset: 100, cluster_count: 4, is_sparse: false },
+            DataRun { cluster_offset: 90, cluster_count: 2, is_sparse: false },
+        ];
+        let encoded = encode_data_runs(&runs);
+        let decoded = decode_data_runs(&encoded).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].cluster_offset, 100);
+        assert_eq!(decoded[1].cluster_offset, 90);
+    }
+
+    #[test]
+    fn test_encode_sparse_run() {
+        let runs = vec![DataRun {
+            cluster_offset: 0,
+            cluster_count: 8,
+            is_sparse: true,
+        }];
+        let encoded = encode_data_runs(&runs);
+        let decoded = decode_data_runs(&encoded).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].cluster_count, 8);
+        assert!(decoded[0].is_sparse);
+    }
+
+    #[test]
+    fn test_encode_large_offsets() {
+        // Simulate runs with large cluster numbers typical of a real 2TB drive.
+        let runs = vec![
+            DataRun { cluster_offset: 786432, cluster_count: 16384, is_sparse: false },
+            DataRun { cluster_offset: 1048576, cluster_count: 8192, is_sparse: false },
+        ];
+        let encoded = encode_data_runs(&runs);
+        let decoded = decode_data_runs(&encoded).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].cluster_offset, 786432);
+        assert_eq!(decoded[0].cluster_count, 16384);
+        assert_eq!(decoded[1].cluster_offset, 1048576);
+        assert_eq!(decoded[1].cluster_count, 8192);
     }
 }
