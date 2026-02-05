@@ -78,6 +78,17 @@ pub struct ScanIndexEntry {
     pub base_record: u64,
 }
 
+/// A contiguous fragment of the MFT on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MftFragment {
+    /// First logical MFT record number in this fragment.
+    pub logical_start: u64,
+    /// Absolute cluster number on disk where this fragment starts.
+    pub cluster_start: u64,
+    /// Number of clusters in this fragment.
+    pub cluster_count: u64,
+}
+
 /// The complete scan result saved to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -89,6 +100,8 @@ pub struct ScanResult {
     pub mft_record_size: u32,
     /// MFT start byte offset on disk (from boot sector).
     pub mft_start_offset: u64,
+    /// Known MFT fragments (from $MFT record 0 data runs).
+    pub mft_fragments: Vec<MftFragment>,
     /// All found records.
     pub records: Vec<ScannedRecord>,
 }

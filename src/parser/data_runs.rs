@@ -82,10 +82,10 @@ pub fn decode_data_runs(buf: &[u8]) -> Result<Vec<DataRun>, ParseError> {
             prev_offset = abs_offset;
 
             if abs_offset < 0 {
-                return Err(ParseError::InvalidDataRun {
-                    offset: pos,
-                    reason: format!("negative absolute cluster offset: {}", abs_offset),
-                });
+                // Corruption: negative absolute offset. Return what we have
+                // so far — partial results are better than nothing for
+                // fragmented MFTs on corrupted drives.
+                break;
             }
 
             runs.push(DataRun {
