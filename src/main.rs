@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use glob::Pattern;
-use log::info;
+use log::{info, warn};
 
 use extractor::{parse_size, ExtractOptions};
 use repairer::RepairOptions;
@@ -140,6 +140,11 @@ enum Commands {
         /// Also repair $MFTMirr (mirror of first 4 MFT records).
         #[arg(long)]
         fix_mirror: bool,
+
+        /// Reconstruct fragment map from all scanned records instead of
+        /// using the partial map from $MFT record 0's data runs.
+        #[arg(long)]
+        reconstruct: bool,
     },
 }
 
@@ -266,11 +271,12 @@ fn main() -> Result<()> {
             dry_run,
             backup,
             fix_mirror,
+            reconstruct,
         } => {
             let device_path = PathBuf::from(&device);
 
             // Load existing scan.
-            let scan = scanner::load_scan(&cli.scan_file)
+            let mut scan = scanner::load_scan(&cli.scan_file)
                 .context("No scan file found. Run 'scan' first.")?;
 
             info!(
@@ -279,10 +285,74 @@ fn main() -> Result<()> {
                 scan.mft_fragments.len()
             );
 
+            if reconstruct {
+                let original_frags = scan.mft_fragments.clone();
+
+                // Determine the VCN boundary for record 0. The MFT's $DATA
+                // may be split across record 0 and extension records (e.g.
+                // record 15). We only reconstruct record 0's portion.
+                // end_vcn from record 0's $DATA = 1,154,035 → records 0 through 4,616,143.
+                let rpc = scan.cluster_size as u64 / scan.mft_record_size as u64;
+                let max_record = if !original_frags.is_empty() {
+                    // Use the end VCN from the original: the scanner stored
+                    // fragments covering VCN 0 through the parsed extent.
+                    // The total clusters in original_frags is a lower bound
+                    // (may be truncated by corruption). Read the actual end_vcn
+                    // from the $DATA attribute header on disk.
+                    let orig_total: u64 = original_frags.iter().map(|f| f.cluster_count).sum();
+                    info!("Original fragments cover {} clusters ({} records)", orig_total, orig_total * rpc);
+                    info!("Searching scan data for record 0's $DATA end VCN...");
+
+                    // Find record 0 in the scan data and parse its $DATA end_vcn.
+                    let end_vcn = scan.records.iter()
+                        .find(|r| r.mft_record_number == 0 && r.base_record == 0)
+                        .and_then(|r| {
+                            use crate::parser::attributes::{iterate_attributes, ATTR_DATA};
+                            let first_attr = u16::from_le_bytes([r.raw_data[0x14], r.raw_data[0x15]]);
+                            let attrs = iterate_attributes(&r.raw_data, first_attr);
+                            attrs.iter()
+                                .find(|a| a.header.attr_type == ATTR_DATA && a.header.name_length == 0 && a.header.non_resident)
+                                .and_then(|a| a.non_resident.as_ref())
+                                .map(|nr| nr.end_vcn)
+                        });
+
+                    if let Some(evcn) = end_vcn {
+                        let max_rec = (evcn + 1) * rpc - 1;
+                        info!("Record 0 $DATA end VCN = {} → reconstructing records 0-{}", evcn, max_rec);
+                        Some(max_rec)
+                    } else {
+                        warn!("Could not find record 0's $DATA end VCN, reconstructing all");
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let reconstructed = repairer::reconstruct_fragments(
+                    &scan.records,
+                    scan.cluster_size,
+                    scan.mft_record_size,
+                    max_record,
+                );
+
+                repairer::print_fragment_comparison(
+                    "Original (from record 0)",
+                    &original_frags,
+                    "Reconstructed (from scan)",
+                    &reconstructed,
+                    scan.cluster_size,
+                    scan.mft_record_size,
+                );
+
+                // Use the reconstructed map.
+                scan.mft_fragments = reconstructed;
+            }
+
             let opts = RepairOptions {
                 dry_run,
                 backup_path: backup,
                 fix_mirror,
+                fit_record: false,
             };
 
             if !dry_run {
