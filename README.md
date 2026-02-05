@@ -16,7 +16,7 @@ Recovery happens in four phases:
 
 3. **Extract** — Reads file data from the raw disk using decoded data runs (or copies resident data directly from the MFT record for small files). Writes everything to an output directory preserving the original folder structure.
 
-4. **Repair** — Rewrites MFT record 0 with correct data runs derived from the scan's fragment map. This fixes the root cause — once the `$MFT`'s own data run list is valid again, the volume becomes mountable and standard tools like `chkdsk` or `ntfsfix` can handle everything else.
+4. **Repair** — Reconstructs the `$MFT`'s own data run list from scan results, then patches it in-place into the existing MFT record 0 on disk. Only the data runs are replaced — all other attributes (`$ATTRIBUTE_LIST`, `$BITMAP`, `$FILE_NAME`, `$STANDARD_INFORMATION`) are preserved. The tool automatically detects when the MFT spans multiple records (via `$ATTRIBUTE_LIST` pointing to extension records like record 15), and only reconstructs the portion belonging to record 0. Once the data runs are valid again, `ntfsfix` can correct the `$MFTMirr` and the volume becomes mountable.
 
 Each phase saves its state so the expensive scan doesn't need to be repeated. Scanning is resumable — if interrupted, it picks up where it left off.
 
@@ -72,24 +72,46 @@ sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --include-delete
 
 ### Repair the MFT (make volume mountable again)
 
+The `--reconstruct` flag tells the repairer to build a new data run list from
+the scan results rather than using the (corrupted) runs already in record 0:
+
 ```bash
-# Dry run first — see exactly what would be written
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --dry-run
+# Dry run first — see the fragment comparison and what would be written
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct --dry-run
 
-# Repair the $MFT (backs up original record 0 automatically)
-sudo rust-ntfs-recover repair /dev/nvme1n1p1
-
-# Also fix the $MFTMirr
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --fix-mirror
+# Repair record 0 (backs up original automatically)
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct
 
 # Custom backup path
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --backup ./mft_backup.bin
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct \
+    --backup /safe/location/mft_record0_original.bin
+
+# Also fix the $MFTMirr
+sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct --fix-mirror
 ```
 
-After repair, try mounting:
+After repair, run ntfsfix to sync the mirror and clear the journal, then mount:
 ```bash
 sudo ntfsfix /dev/nvme1n1p1
-sudo mount -t ntfs-3g /dev/nvme1n1p1 /mnt/recovered
+sudo mount -t ntfs-3g -o ro /dev/nvme1n1p1 /mnt/recovered
+```
+
+#### How repair works
+
+The repairer patches the existing record 0 in-place. It reads the record from
+disk, locates the unnamed `$DATA` attribute, replaces only the data run bytes
+within that attribute, and writes the record back. All other attributes
+(`$ATTRIBUTE_LIST`, `$BITMAP`, `$FILE_NAME`, `$STANDARD_INFORMATION`) and the
+record header are preserved. This is critical for MFTs that span multiple
+records via `$ATTRIBUTE_LIST` — the tool detects the VCN boundary from record
+0's `$DATA` header and only reconstructs fragments within that range.
+
+#### Restoring from backup
+
+The backup is a raw 1024-byte copy of the original record 0. To restore:
+```bash
+# MFT record 0 is at byte offset 0x4000 (cluster 4 * 4096)
+sudo dd if=mft_record0_backup.bin of=/dev/nvme1n1p1 bs=1024 seek=16 conv=notrunc
 ```
 
 ### Works with disk images too
@@ -127,6 +149,7 @@ Extract Options:
       --dry-run                  Show what would be extracted
 
 Repair Options:
+      --reconstruct              Rebuild data runs from scan results (required for corrupted runs)
       --dry-run                  Show what would be written without modifying disk
       --backup <PATH>            Custom path for record 0 backup
       --fix-mirror               Also repair $MFTMirr
