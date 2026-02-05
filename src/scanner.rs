@@ -66,9 +66,13 @@ pub fn scan_device(
         sector_size, cluster_size, record_size
     );
 
-    // Get file size.
-    let file = File::open(path).context("failed to open device/image")?;
-    let file_size = file.metadata()?.len();
+    // Get device/file size. metadata().len() returns 0 for block devices,
+    // so we seek to the end to determine the real size.
+    let mut size_file = File::open(path).context("failed to open device/image")?;
+    let file_size = size_file.seek(SeekFrom::End(0))?;
+    if file_size == 0 {
+        anyhow::bail!("Device/image reports size 0 — check permissions or path");
+    }
     info!(
         "Device/image size: {} bytes ({:.2} GB)",
         file_size,
