@@ -13,29 +13,30 @@ use crate::parser::standard_info::parse_standard_info;
 use crate::types::{DirectoryTree, FileEntry, ScanResult};
 
 /// Phase 2: Parse all scanned MFT records and reconstruct the directory tree.
+///
+/// All records are included for path resolution — even deleted ones — because
+/// on corrupted drives, directory records often have the "in use" flag cleared
+/// but are still needed to rebuild paths. The `include_deleted` flag only
+/// controls whether deleted *files* appear in the final output.
 pub fn rebuild_tree(scan: &ScanResult, include_deleted: bool) -> Result<DirectoryTree> {
     let mut tree = DirectoryTree::new();
 
     info!("Phase 2: Parsing {} MFT records...", scan.records.len());
 
-    // First pass: parse all records into FileEntry objects.
-    // We may see multiple records with the same MFT number (old versions, extensions).
-    // Collect them all, then resolve.
     let mut entries_by_mft: HashMap<u64, Vec<FileEntry>> = HashMap::new();
-    let mut extension_records: Vec<(u64, &[u8])> = Vec::new(); // (base_record, raw_data)
+    let mut extension_records: Vec<(u64, &[u8])> = Vec::new();
+    let mut skipped_extensions = 0u64;
+    let mut skipped_no_filename = 0u64;
 
     for rec in &scan.records {
         if rec.base_record != 0 {
-            // Extension record — save for later.
             extension_records.push((rec.base_record, &rec.raw_data));
+            skipped_extensions += 1;
             continue;
         }
 
-        let is_deleted = rec.flags & 0x01 == 0;
-        if is_deleted && !include_deleted {
-            continue;
-        }
-
+        // Parse ALL records — do NOT filter by deleted status here.
+        // We need deleted directories for path resolution on corrupted drives.
         match parse_record_to_entry(rec.mft_record_number, rec.sequence_number, &rec.raw_data) {
             Some(entry) => {
                 entries_by_mft
@@ -44,6 +45,7 @@ pub fn rebuild_tree(scan: &ScanResult, include_deleted: bool) -> Result<Director
                     .push(entry);
             }
             None => {
+                skipped_no_filename += 1;
                 debug!(
                     "Could not parse record {} at offset {:#x}",
                     rec.mft_record_number, rec.disk_offset
@@ -52,12 +54,27 @@ pub fn rebuild_tree(scan: &ScanResult, include_deleted: bool) -> Result<Director
         }
     }
 
-    // Deduplicate: for each MFT number, pick the entry with the highest sequence number.
+    info!(
+        "Parse stats: {} base records parsed, {} extension records, {} without filename",
+        entries_by_mft.len(),
+        skipped_extensions,
+        skipped_no_filename
+    );
+
+    // Deduplicate: for each MFT number, pick the best entry.
+    // Prefer in-use over deleted, then highest sequence number.
     for (mft_num, mut entries) in entries_by_mft {
-        entries.sort_by(|a, b| b.sequence_number.cmp(&a.sequence_number));
+        entries.sort_by(|a, b| {
+            // Prefer in-use (not deleted) records.
+            let a_alive = !a.is_deleted;
+            let b_alive = !b.is_deleted;
+            b_alive
+                .cmp(&a_alive)
+                .then(b.sequence_number.cmp(&a.sequence_number))
+        });
         let mut best = entries.into_iter().next().unwrap();
 
-        // If this entry has no data runs but there are extension records, try to get them.
+        // Merge data runs from extension records.
         if best.data_runs.is_empty() && best.resident_data.is_none() && !best.is_directory {
             for (base_rec, ext_data) in &extension_records {
                 if *base_rec == mft_num {
@@ -71,7 +88,18 @@ pub fn rebuild_tree(scan: &ScanResult, include_deleted: bool) -> Result<Director
         tree.entries.insert(mft_num, best);
     }
 
-    info!("Parsed {} unique file entries", tree.entries.len());
+    let total = tree.entries.len();
+    let dir_count = tree.entries.values().filter(|e| e.is_directory).count();
+    let deleted_dirs = tree
+        .entries
+        .values()
+        .filter(|e| e.is_directory && e.is_deleted)
+        .count();
+
+    info!(
+        "Unique entries: {} ({} directories, {} of which deleted but kept for path resolution)",
+        total, dir_count, deleted_dirs
+    );
 
     // Build parent→children map.
     let all_mft_nums: Vec<u64> = tree.entries.keys().cloned().collect();
@@ -86,13 +114,41 @@ pub fn rebuild_tree(scan: &ScanResult, include_deleted: bool) -> Result<Director
     // Identify orphans.
     identify_orphans(&mut tree);
 
-    let dir_count = tree.entries.values().filter(|e| e.is_directory).count();
-    let file_count = tree.entries.len() - dir_count;
+    // Now remove deleted entries that the user didn't ask for, AFTER path
+    // resolution is complete (so they still helped resolve paths for others).
+    if !include_deleted {
+        let to_remove: Vec<u64> = tree
+            .entries
+            .iter()
+            .filter(|(_, e)| e.is_deleted && !e.is_directory)
+            .map(|(k, _)| *k)
+            .collect();
+        for mft_num in &to_remove {
+            tree.entries.remove(mft_num);
+        }
+        // Also clean children map.
+        for children in tree.children.values_mut() {
+            children.retain(|c| tree.entries.contains_key(c));
+        }
+        tree.orphaned.retain(|o| tree.entries.contains_key(o));
+    }
+
+    let final_dirs = tree.entries.values().filter(|e| e.is_directory).count();
+    let final_files = tree.entries.len() - final_dirs;
+    let rooted = tree
+        .entries
+        .values()
+        .filter(|e| {
+            e.full_path
+                .as_ref()
+                .map(|p| !p.contains("__ORPHANED__") && !p.contains("__CYCLE__"))
+                .unwrap_or(false)
+        })
+        .count();
+
     info!(
-        "Tree rebuilt: {} directories, {} files, {} orphaned",
-        dir_count,
-        file_count,
-        tree.orphaned.len()
+        "Tree rebuilt: {} directories, {} files, {} with full paths, {} orphaned",
+        final_dirs, final_files, rooted, tree.orphaned.len()
     );
 
     Ok(tree)
@@ -100,9 +156,7 @@ pub fn rebuild_tree(scan: &ScanResult, include_deleted: bool) -> Result<Director
 
 /// Parse a single MFT record's attributes into a FileEntry.
 fn parse_record_to_entry(mft_num: u64, seq_num: u16, raw: &[u8]) -> Option<FileEntry> {
-    // Parse attributes.
-    // First attribute offset is at raw[0x14..0x16].
-    if raw.len() < 0x16 {
+    if raw.len() < 0x18 {
         return None;
     }
     let first_attr_offset = u16::from_le_bytes([raw[0x14], raw[0x15]]);
@@ -132,7 +186,6 @@ fn parse_record_to_entry(mft_num: u64, seq_num: u16, raw: &[u8]) -> Option<FileE
             ATTR_FILE_NAME => {
                 if let Some(content) = attr.resident_content(raw) {
                     if let Ok(fn_attr) = parse_filename_attr(content) {
-                        // Prefer Win32 or Win32+DOS names over DOS-only names.
                         let dominated = match &best_filename {
                             None => true,
                             Some(existing) => {
@@ -146,7 +199,6 @@ fn parse_record_to_entry(mft_num: u64, seq_num: u16, raw: &[u8]) -> Option<FileE
                             }
                         };
                         if dominated {
-                            // Update file_size from the filename attribute if we haven't got it from $DATA.
                             if file_size == 0 {
                                 file_size = fn_attr.real_size;
                             }
@@ -156,7 +208,6 @@ fn parse_record_to_entry(mft_num: u64, seq_num: u16, raw: &[u8]) -> Option<FileE
                 }
             }
             ATTR_DATA => {
-                // Check if this is the unnamed (default) $DATA stream.
                 if attr.header.name_length == 0 {
                     is_compressed = attr.header.flags & 0x0001 != 0;
                     is_encrypted = attr.header.flags & 0x4000 != 0;
@@ -172,7 +223,6 @@ fn parse_record_to_entry(mft_num: u64, seq_num: u16, raw: &[u8]) -> Option<FileE
                             }
                         }
                     } else {
-                        // Resident data.
                         if let Some(content) = attr.resident_content(raw) {
                             resident_data = Some(content.to_vec());
                             file_size = content.len() as u64;
@@ -217,7 +267,10 @@ fn extract_data_runs_from_record(
     let attrs = iterate_attributes(raw, first_attr_offset);
 
     for attr in &attrs {
-        if attr.header.attr_type == ATTR_DATA && attr.header.non_resident && attr.header.name_length == 0 {
+        if attr.header.attr_type == ATTR_DATA
+            && attr.header.non_resident
+            && attr.header.name_length == 0
+        {
             if let Some(run_bytes) = attr.data_run_bytes(raw) {
                 if let Ok(runs) = decode_data_runs(run_bytes) {
                     return Some(runs);
@@ -230,23 +283,41 @@ fn extract_data_runs_from_record(
 
 /// Resolve full paths for all entries by walking parent chains.
 fn resolve_paths(tree: &mut DirectoryTree) {
+    // Pre-cache paths to avoid repeated traversal.
     let mft_nums: Vec<u64> = tree.entries.keys().cloned().collect();
+    let mut path_cache: HashMap<u64, String> = HashMap::new();
 
-    for mft_num in mft_nums {
-        if tree.entries[&mft_num].full_path.is_some() {
-            continue;
+    // Root is always empty path.
+    path_cache.insert(5, String::new());
+
+    for mft_num in &mft_nums {
+        if !path_cache.contains_key(mft_num) {
+            let path = build_path_cached(tree, *mft_num, &mut path_cache, &mut HashSet::new());
+            path_cache.insert(*mft_num, path);
         }
-        let path = build_path(tree, mft_num, &mut HashSet::new());
-        if let Some(entry) = tree.entries.get_mut(&mft_num) {
-            entry.full_path = Some(path);
+    }
+
+    // Apply cached paths to entries.
+    for (mft_num, path) in &path_cache {
+        if let Some(entry) = tree.entries.get_mut(mft_num) {
+            entry.full_path = Some(path.clone());
         }
     }
 }
 
-/// Recursively build the path for a record, detecting cycles.
-fn build_path(tree: &DirectoryTree, mft_num: u64, visited: &mut HashSet<u64>) -> String {
+/// Build path with caching to avoid O(depth * N) traversal.
+fn build_path_cached(
+    tree: &DirectoryTree,
+    mft_num: u64,
+    cache: &mut HashMap<u64, String>,
+    visited: &mut HashSet<u64>,
+) -> String {
+    // Check cache first.
+    if let Some(cached) = cache.get(&mft_num) {
+        return cached.clone();
+    }
+
     if !visited.insert(mft_num) {
-        // Cycle detected.
         return format!("__CYCLE__/{}", mft_num);
     }
 
@@ -255,32 +326,34 @@ fn build_path(tree: &DirectoryTree, mft_num: u64, visited: &mut HashSet<u64>) ->
         None => return format!("__ORPHANED__/{}", mft_num),
     };
 
-    // Root directory (MFT record 5).
     if mft_num == 5 {
-        return String::new();
+        let path = String::new();
+        cache.insert(mft_num, path.clone());
+        return path;
     }
 
     let parent = entry.parent_record_number;
-    let name = &entry.filename;
+    let name = entry.filename.clone();
 
     if parent == mft_num {
-        // Self-referencing.
-        return name.clone();
+        cache.insert(mft_num, name.clone());
+        return name;
     }
 
     let parent_path = if parent == 5 {
         String::new()
-    } else if tree.entries.contains_key(&parent) {
-        build_path(tree, parent, visited)
     } else {
-        format!("__ORPHANED__/{}", parent)
+        build_path_cached(tree, parent, cache, visited)
     };
 
-    if parent_path.is_empty() {
-        name.clone()
+    let path = if parent_path.is_empty() {
+        name
     } else {
         format!("{}/{}", parent_path, name)
-    }
+    };
+
+    cache.insert(mft_num, path.clone());
+    path
 }
 
 /// Mark entries as orphaned if their parent chain doesn't reach root.
