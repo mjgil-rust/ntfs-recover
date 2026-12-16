@@ -508,3 +508,12 @@ pub fn volume_check_image(path: &Path, dirty: bool, pending_log: bool, conflicts
     fs::write(path, &disk).unwrap();
     disk
 }
+
+#[allow(dead_code)]
+pub fn add_unlisted_cluster_claim(path: &Path) {
+    let mut disk = fs::read(path).unwrap();
+    // Slot 8 is clear in the MFT bitmap. Its FILE header and data run still
+    // claim the MFT cluster containing the root directory's FILE record.
+    record(&mut disk, 8, 4, IN_USE, &[nonresident(0x80, "", 2, 1)]);
+    fs::write(path, disk).unwrap();
+}

@@ -29,6 +29,8 @@ pub struct Volume {
     pub boot: BootSector,
     mft: Stream,
     allocation: Result<Vec<u8>>,
+    mft_extents: Vec<(u64, u16)>,
+    overlay: Option<(u64, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -327,6 +329,8 @@ impl Volume {
             boot,
             mft: Stream::default(),
             allocation: Ok(Vec::new()),
+            mft_extents: Vec::new(),
+            overlay: None,
         };
         let mut bytes = vec![0; record_size];
         volume.read_at(start, &mut bytes)?;
@@ -340,6 +344,7 @@ impl Volume {
             .context("MFT DATA stream missing")?;
         let mut mft = Stream::default();
         mft.append(&base, data, &volume.boot)?;
+        volume.mft_extents.push((0, data.header.attribute_id));
         let entries = volume.read_mft_attribute_list(&base);
         if mft.initialized > mft.mapped {
             let mut data_extents: Vec<_> = entries
@@ -353,11 +358,11 @@ impl Volume {
             data_extents.sort_unstable_by_key(|entry| entry.start_vcn);
             for entry in data_extents {
                 let extension = volume.read_mft_extension(&mft, &base, entry)?;
-                mft.append(
-                    &extension,
-                    listed_attribute(&extension, entry)?,
-                    &volume.boot,
-                )?;
+                let attr = listed_attribute(&extension, entry)?;
+                mft.append(&extension, attr, &volume.boot)?;
+                volume
+                    .mft_extents
+                    .push((entry.mft_record_number, attr.header.attribute_id));
             }
         }
         mft.complete()?;
@@ -578,13 +583,24 @@ impl Volume {
                 number,
                 result.and_then(|slot| slot.context("empty allocated FILE slot")),
             );
+            Ok(())
         })
     }
 
     /// Read every initialized slot, including those the MFT bitmap marks free.
     pub fn visit_slots(
         &mut self,
-        visit: impl FnMut(&mut Self, u64, Result<Option<Record>>),
+        mut visit: impl FnMut(&mut Self, u64, Result<Option<Record>>),
+    ) -> Result<()> {
+        self.try_visit_slots(|volume, number, result| {
+            visit(volume, number, result);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn try_visit_slots(
+        &mut self,
+        visit: impl FnMut(&mut Self, u64, Result<Option<Record>>) -> Result<()>,
     ) -> Result<()> {
         self.visit_mft_slots(false, visit)
     }
@@ -592,7 +608,7 @@ impl Volume {
     fn visit_mft_slots(
         &mut self,
         allocated_only: bool,
-        mut visit: impl FnMut(&mut Self, u64, Result<Option<Record>>),
+        mut visit: impl FnMut(&mut Self, u64, Result<Option<Record>>) -> Result<()>,
     ) -> Result<()> {
         let size = self.boot.mft_record_size as usize;
         let batch = (1024 * 1024 / size) as u64;
@@ -628,7 +644,7 @@ impl Volume {
                     // Isolate read failures so a bad sector does not hide adjacent records.
                     self.raw_record(number).and_then(|bytes| parse(&bytes))
                 };
-                visit(self, number, result);
+                visit(self, number, result)?;
             }
         }
         Ok(())
@@ -668,7 +684,27 @@ impl Volume {
         Ok(bytes)
     }
 
-    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    pub(crate) fn is_mft_extent(&self, number: u64, attr: &Attribute) -> bool {
+        attr.header.attr_type == ATTR_DATA
+            && attr.header.name_length == 0
+            && self
+                .mft_extents
+                .contains(&(number, attr.header.attribute_id))
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn device_block(&self) -> u64 {
+        self.device_block
+    }
+
+    pub(crate) fn overlay(&mut self, patch: Option<(u64, Vec<u8>)>) {
+        self.overlay = patch;
+    }
+
+    pub(crate) fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
         let end = offset
             .checked_add(bytes.len() as u64)
             .context("disk offset overflow")?;
@@ -685,6 +721,15 @@ impl Volume {
             self.file.read_exact(&mut buffer)?;
             let prefix = (offset - start) as usize;
             bytes.copy_from_slice(&buffer[prefix..prefix + bytes.len()]);
+        }
+        if let Some((start, replacement)) = &self.overlay {
+            let first = offset.max(*start);
+            let last = end.min(start + replacement.len() as u64);
+            if first < last {
+                bytes[(first - offset) as usize..(last - offset) as usize].copy_from_slice(
+                    &replacement[(first - start) as usize..(last - start) as usize],
+                );
+            }
         }
         Ok(())
     }
@@ -720,6 +765,10 @@ pub fn bit(bitmap: &[u8], number: u64) -> bool {
 }
 
 pub fn open_source(path: &Path) -> Result<File> {
+    Ok(File::open(source_path(path)?)?)
+}
+
+pub(crate) fn source_path(path: &Path) -> Result<std::path::PathBuf> {
     let meta = path
         .metadata()
         .with_context(|| format!("inspect {}", path.display()))?;
@@ -749,11 +798,11 @@ pub fn open_source(path: &Path) -> Result<File> {
                     }),
                 "specify an NTFS partition device, such as /dev/rdiskNsM"
             );
-            return Ok(File::open(canonical)?);
+            return Ok(canonical);
         }
     }
     ensure!(meta.is_file(), "specify a regular NTFS partition image");
-    Ok(File::open(path)?)
+    Ok(path.canonicalize()?)
 }
 
 fn geometry(file: &File) -> Result<(u64, u64)> {

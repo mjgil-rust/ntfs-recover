@@ -333,7 +333,7 @@ fn check_extension_bases(volume: &mut Volume, extensions: Vec<(u64, u64)>, repor
     }
 }
 
-fn read_volume_flags(volume: &mut Volume) -> Result<u16> {
+pub(crate) fn read_volume_flags(volume: &mut Volume) -> Result<u16> {
     let record = volume.file_record(3)?;
     ensure!(record.header.is_in_use(), "$Volume record is unused");
     let info = record
@@ -396,7 +396,11 @@ fn normalized_mirror_record(bytes: &mut [u8]) -> Result<&[u8]> {
     Ok(&bytes[..used])
 }
 
-fn physical_runs(record: &Record, attr: &Attribute, clusters: u64) -> Result<Vec<DataRun>> {
+pub(crate) fn physical_runs(
+    record: &Record,
+    attr: &Attribute,
+    clusters: u64,
+) -> Result<Vec<DataRun>> {
     let desc = attr
         .non_resident
         .as_ref()
@@ -487,6 +491,39 @@ fn cluster_coverage(mut claims: Vec<Claim>, report: &mut Report) -> Vec<Range<u6
         }
     }
     covered
+}
+
+pub(crate) fn require_allocated(volume: &mut Volume, offset: u64, len: usize) -> Result<()> {
+    let record = volume.record(6)?;
+    ensure!(record.header.is_in_use(), "$Bitmap record is unused");
+    let attr = record
+        .named(ATTR_DATA, "")?
+        .context("$Bitmap DATA missing")?;
+    let cluster_size = u64::from(volume.boot.cluster_size);
+    let first = offset / cluster_size;
+    let last = (offset + len as u64).div_ceil(cluster_size);
+    ensure!(
+        last <= volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster),
+        "repair range is outside allocated cluster geometry"
+    );
+    let start = first / 8;
+    let mut bytes = vec![0; (last.div_ceil(8) - start) as usize];
+    if attr.header.non_resident {
+        let stream = Stream::single(&record, attr, &volume.boot)?;
+        volume.read_stream(&stream, start, &mut bytes)?;
+    } else {
+        bytes.copy_from_slice(
+            record
+                .resident(attr)?
+                .get(start as usize..last.div_ceil(8) as usize)
+                .context("short volume bitmap")?,
+        );
+    }
+    ensure!(
+        (first..last).all(|cluster| crate::check_volume::bit(&bytes, cluster - start * 8)),
+        "repair overlaps a cluster marked free in the volume bitmap"
+    );
+    Ok(())
 }
 
 fn check_bitmap(

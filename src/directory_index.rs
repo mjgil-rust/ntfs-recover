@@ -913,12 +913,16 @@ fn repair_plan(volume: &mut Volume, number: u64) -> Result<Plan> {
         inspection.edits.len() == 1,
         "repair requires stale entries in one supported index leaf"
     );
-    let mut edit = inspection.edits.pop().context("missing index edit")?;
+    let edit = inspection.edits.pop().context("missing index edit")?;
     ensure!(
         inspection.report.findings.len() == edit.stale.len(),
         "repair does not cover every stale reference in the selected directory"
     );
     verify_exclusive_runs(volume, number, &edit)?;
+    finish_plan(volume, inspection, edit)
+}
+
+fn finish_plan(volume: &mut Volume, inspection: Inspection, mut edit: LeafEdit) -> Result<Plan> {
     let mut end = edit.node_end;
     let offset = edit.node_offset;
     if let Some(collapse) = &edit.collapse {
@@ -962,6 +966,162 @@ fn repair_plan(volume: &mut Volume, number: u64) -> Result<Plan> {
             .filter_map(|finding| finding.name)
             .collect(),
     })
+}
+
+/// A single protected record, suitable for one aligned device write.
+pub(crate) struct LinkRepair {
+    pub offset: u64,
+    pub original: Vec<u8>,
+    pub replacement: Vec<u8>,
+    pub reserved: Vec<(u64, Vec<u8>)>,
+    pub backlinks: HashSet<Link>,
+}
+
+pub(crate) fn plan_link_repair(
+    volume: &mut Volume,
+    number: u64,
+    name: &str,
+    reference: u64,
+) -> Result<LinkRepair> {
+    ensure!(
+        number >= 5 && !name.contains(char::REPLACEMENT_CHARACTER),
+        "invalid directory or link name"
+    );
+    let flags = crate::fsck::read_volume_flags(volume)?;
+    // Allow the dirty bit and the 0x0200 bit observed with it on the supported
+    // volume. Neither flag is modified by this single-link repair.
+    ensure!(
+        matches!(flags, 0 | 1 | 0x0201),
+        "unsupported volume flags {flags:#06x}"
+    );
+    let journal = crate::fsck_log::inspect(volume);
+    ensure!(
+        matches!(
+            journal.state,
+            crate::fsck_log::LogState::Empty | crate::fsck_log::LogState::Clean
+        ),
+        "journal must be empty or clean: {}",
+        journal.detail
+    );
+    let mut inspection = inspect(volume, number, true, Some(&HashSet::new()), None)?;
+    let [finding] = inspection.report.findings.as_slice() else {
+        bail!("repair requires exactly one finding for the exact stale link");
+    };
+    ensure!(
+        finding.kind == "stale reference"
+            && finding.name.as_deref() == Some(name)
+            && finding.reference == Some(reference)
+            && inspection.reserved.contains(&(reference & RECORD_MASK)),
+        "the exact stale link to a reserved record was not verified"
+    );
+    ensure!(
+        inspection.edits.len() == 1,
+        "index layout cannot be repaired with one record write"
+    );
+    let edit = inspection.edits.pop().context("missing index edit")?;
+    ensure!(
+        edit.stale.len() == 1,
+        "repair would affect additional links"
+    );
+    let [(offset, len)] = edit.physical_ranges.as_slice() else {
+        bail!("repair requires a contiguous protected record");
+    };
+    let (offset, len) = (*offset, *len);
+    let alignment = volume
+        .device_block()
+        .max(u64::from(volume.boot.bytes_per_sector));
+    ensure!(
+        offset.is_multiple_of(alignment) && (len as u64).is_multiple_of(alignment),
+        "repair is not aligned to the partition sectors"
+    );
+    ensure!(
+        len == edit.original.len() && len == edit.decoded.len(),
+        "incomplete protected record"
+    );
+    crate::fsck::require_allocated(volume, offset, len)?;
+
+    let parent = volume.record(number)?.reference(number);
+    let cluster = u64::from(volume.boot.cluster_size);
+    let cluster_count = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
+    let mut backlinks = HashSet::new();
+    log::info!("Checking MFT links and ownership of the repair sectors");
+    volume.try_visit_slots(|volume, child, slot| {
+        let result: Result<()> = (|| {
+            let occupied = volume.occupied(child) == Some(true);
+            let Some(record) = slot? else {
+                ensure!(!occupied, "empty allocated FILE slot");
+                return Ok(());
+            };
+            if record.header.is_in_use() {
+                collect_file_names(volume, child, &record, Some(parent), |link| {
+                    backlinks.insert(link);
+                })?;
+            } else if !occupied {
+                return Ok(());
+            }
+            for attr in record.attrs.iter().filter(|attr| attr.header.non_resident) {
+                let owner = match edit.allocation_attribute {
+                    Some(id) => {
+                        child == number
+                            && attr.header.attr_type == INDEX_ALLOCATION
+                            && attr.header.attribute_id == id
+                    }
+                    None => volume.is_mft_extent(child, attr),
+                };
+                if owner {
+                    continue;
+                }
+                for run in crate::fsck::physical_runs(&record, attr, cluster_count)? {
+                    if !run.is_sparse {
+                        let start = run.cluster_offset * cluster;
+                        let end = start + run.cluster_count * cluster;
+                        ensure!(
+                            offset >= end || start >= offset + len as u64,
+                            "repair overlaps another attribute"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+        result.with_context(|| format!("verify ownership and backlinks at MFT record {child}"))
+    })?;
+    let plan = finish_plan(volume, inspection, edit)?;
+    volume.overlay(Some((offset, plan.replacement.clone())));
+    let verified = verify_link_repair(volume, number, &plan.reserved, &backlinks);
+    volume.overlay(None);
+    verified.context("check staged link removal")?;
+    Ok(LinkRepair {
+        offset,
+        original: plan.original,
+        replacement: plan.replacement,
+        reserved: plan.reserved,
+        backlinks,
+    })
+}
+
+pub(crate) fn verify_link_repair(
+    volume: &mut Volume,
+    number: u64,
+    reserved: &[(u64, Vec<u8>)],
+    backlinks: &HashSet<Link>,
+) -> Result<()> {
+    for (record, original) in reserved {
+        ensure!(
+            volume.occupied(*record) == Some(true) && volume.raw_record(*record)? == *original,
+            "repair changed reserved MFT record {record}"
+        );
+    }
+    let report = check_with_backlinks(volume, number, backlinks)?;
+    if let Some(finding) = report.findings.first() {
+        bail!(
+            "repaired directory failed verification: {} {} {}",
+            finding.kind,
+            finding.name.as_deref().unwrap_or_default(),
+            finding.detail
+        );
+    }
+    Ok(())
 }
 
 // Check that no unrelated attribute claims the physical bytes in the edit.

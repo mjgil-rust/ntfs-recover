@@ -4,6 +4,9 @@ mod directory_index;
 mod extractor;
 mod fsck;
 mod fsck_log;
+mod link_repair;
+#[cfg(target_os = "macos")]
+mod macos_disk;
 #[allow(dead_code)]
 mod parser;
 #[allow(dead_code)]
@@ -95,6 +98,32 @@ enum Commands {
         /// Write a verified new image. Omit to preview.
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+
+    /// Preview or remove one stale directory link to a reserved MFT record.
+    RepairLink {
+        /// NTFS partition image or unmounted macOS partition device.
+        source: PathBuf,
+        /// Directory MFT record number.
+        #[arg(long)]
+        record: u64,
+        /// Exact spelling of the stale index entry.
+        #[arg(long)]
+        name: String,
+        /// Full decimal NTFS file reference, including its sequence number.
+        #[arg(long)]
+        reference: u64,
+        /// Create this recovery backup and apply the verified repair. Omit to preview.
+        #[arg(long)]
+        backup: Option<PathBuf>,
+    },
+
+    /// Restore the original sectors from a repair-link recovery backup.
+    RestoreLink {
+        /// The same NTFS partition image or unmounted macOS partition device.
+        source: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
     },
 
     /// Scan disk for MFT records.
@@ -229,6 +258,14 @@ fn main() -> Result<()> {
 
         Commands::RepairIndex { source, record, output } => {
             directory_index::repair_copy(&source, record, output.as_deref())?;
+        }
+
+        Commands::RepairLink { source, record, name, reference, backup } => {
+            link_repair::repair(&source, record, &name, reference, backup.as_deref())?;
+        }
+
+        Commands::RestoreLink { source, backup } => {
+            link_repair::restore(&source, &backup)?;
         }
 
         Commands::Scan { device } => {

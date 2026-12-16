@@ -135,6 +135,37 @@ The repair requires a complete MFT backlink check. Unreadable metadata, missing
 live links, corrupt index blocks, and changes that would require rebuilding the
 tree need a different repair. Physical devices support checking only.
 
+### Remove one stale link on an unmounted partition
+
+`repair-link` targets one exact index entry pointing to an allocated MFT
+record whose FILE header is unused and whose sequence number has changed.
+Use the decimal `reference` from `check --json` or `fsck --json`. The
+command checks the journal, live backlinks, and ownership of the sectors it
+would change. It stages and verifies the new index before it writes.
+
+```sh
+sudo rust-ntfs-recover repair-link /dev/rdiskNsM --record 5 \
+    --name ._sample.mkv --reference 281474976710666
+sudo rust-ntfs-recover repair-link /dev/rdiskNsM --record 5 \
+    --name ._sample.mkv --reference 281474976710666 \
+    --backup ./trash-link-backup.json
+```
+
+The first command previews. Supplying a new backup path applies the repair
+after storing the original and replacement bytes on separate mounted storage.
+The same commands work on regular partition images. Device writes on macOS
+require an exclusive Disk Arbitration claim and a single contiguous,
+sector-aligned protected record. The repair preserves the reserved record,
+its cluster allocations, the volume flags, and the journal.
+
+To undo the write, or recover if it stopped between sectors, use the same
+unmounted partition and backup. The restore command verifies the saved plan
+against the volume and accepts sectors matching the saved original or replacement.
+
+```sh
+sudo rust-ntfs-recover restore-link /dev/rdiskNsM --backup ./trash-link-backup.json
+```
+
 ### Repair the MFT (make volume mountable again)
 
 The `--reconstruct` flag tells the repairer to build a new data run list from
