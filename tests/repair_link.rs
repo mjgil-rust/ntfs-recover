@@ -80,6 +80,37 @@ fn repairs_the_exact_link_on_a_dirty_volume_and_can_restore_it() {
 }
 
 #[test]
+fn preserves_allocated_zero_filled_slots_and_rejects_unreadable_records() {
+    let scratch = Scratch::new();
+    let path = scratch.join("source.img");
+    let backup = scratch.join("backup.json");
+    let mut original = fixture(&path, false);
+    let slot = MFT + 8 * RECORD;
+    assert!(original[slot..slot + RECORD].iter().all(|&byte| byte == 0));
+    // Set the allocation bit for the zero-filled FILE slot 8.
+    original[MFT + 56 + 72 + 25] |= 1;
+    let mut unreadable = original.clone();
+    unreadable[slot] = 0xff;
+    fs::write(&path, &unreadable).unwrap();
+    let args = ["--backup", backup.to_str().unwrap()];
+    refused(
+        repair(&path, NAME, REFERENCE, &args),
+        "verify ownership and backlinks at MFT record 8",
+    );
+    assert_eq!(fs::read(&path).unwrap(), unreadable);
+    assert!(!backup.exists());
+
+    fs::write(&path, &original).unwrap();
+    success(repair(&path, NAME, REFERENCE, &args));
+    let repaired = fs::read(&path).unwrap();
+    let edited = MFT + 5 * RECORD;
+    assert_eq!(repaired[..edited], original[..edited]);
+    assert_eq!(repaired[edited + RECORD..], original[edited + RECORD..]);
+    success(run("restore-link", &path, &args));
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
 fn rejects_the_wrong_reference_or_pending_journal_before_writing() {
     let scratch = Scratch::new();
     let path = scratch.join("source.img");

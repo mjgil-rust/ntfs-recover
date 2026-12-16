@@ -1047,16 +1047,16 @@ pub(crate) fn plan_link_repair(
     log::info!("Checking MFT links and ownership of the repair sectors");
     volume.try_visit_slots(|volume, child, slot| {
         let result: Result<()> = (|| {
-            let occupied = volume.occupied(child) == Some(true);
             let Some(record) = slot? else {
-                ensure!(!occupied, "empty allocated FILE slot");
+                // A zero-filled slot has no FILE_NAME or cluster claims. Leave
+                // its allocation bit as it is, even if the bitmap reserves it.
                 return Ok(());
             };
             if record.header.is_in_use() {
                 collect_file_names(volume, child, &record, Some(parent), |link| {
                     backlinks.insert(link);
                 })?;
-            } else if !occupied {
+            } else if volume.occupied(child) != Some(true) {
                 return Ok(());
             }
             for attr in record.attrs.iter().filter(|attr| attr.header.non_resident) {
