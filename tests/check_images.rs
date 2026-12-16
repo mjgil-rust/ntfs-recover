@@ -1,0 +1,324 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::{image, put16, put32, Scratch, INDEX, MFT, RECORD};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn healthy_resident_and_allocated_indexes_are_read_only() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    for external in [false, true] {
+        let original = image(&input, external, false, false);
+        let result = run(&["check", path(&input)]);
+        assert!(result.status.success(), "{}", text(&result));
+        assert!(text(&result).contains("clean"));
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+}
+
+#[test]
+fn repairs_a_stale_leaf_on_a_verified_copy_and_keeps_the_reused_record() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let fixed = scratch.join("fixed.img");
+    let original = image(&input, false, true, false);
+    let result = run(&["check", path(&input)]);
+    assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+    assert!(text(&result).contains("stale reference") && text(&result).contains("._sample.mkv"));
+    let preview = run(&["repair-index", path(&input)]);
+    assert!(preview.status.success(), "{}", text(&preview));
+    assert!(text(&preview).contains("._sample.mkv"));
+    let apply = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(apply.status.success(), "{}", text(&apply));
+    assert!(run(&["check", path(&fixed)]).status.success());
+    assert_eq!(fs::read(&input).unwrap(), original);
+    let patched = fs::read(&fixed).unwrap();
+    let root_offset = MFT + 5 * RECORD;
+    assert_eq!(&patched[..root_offset], &original[..root_offset]);
+    assert_eq!(
+        &patched[root_offset + RECORD..],
+        &original[root_offset + RECORD..]
+    );
+    let duplicate = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(!duplicate.status.success());
+    assert_eq!(fs::read(&fixed).unwrap(), patched);
+}
+
+#[test]
+fn refuses_repair_when_a_live_name_is_missing() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let fixed = scratch.join("fixed.img");
+    let original = image(&input, false, true, true);
+    let result = run(&["check", path(&input)]);
+    assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+    assert!(
+        text(&result).contains("missing index entry"),
+        "{}",
+        text(&result)
+    );
+    let result = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(!result.status.success());
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn detects_corrupt_indx_signature_fixup_and_child_pointer() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    for (offset, message) in [(INDEX, "INDX"), (INDEX + 510, "fixup")] {
+        let mut data = image(&input, true, false, false);
+        data[offset] ^= 0xff;
+        fs::write(&input, &data).unwrap();
+        let result = run(&["check", path(&input)]);
+        assert!(!result.status.success());
+        assert!(text(&result).contains(message), "{}", text(&result));
+        assert_eq!(fs::read(&input).unwrap(), data);
+    }
+
+    let mut data = image(&input, true, false, false);
+    // Add another child pointer to a valid INDX slot and make it point to itself.
+    let child_node = INDEX + 24;
+    put32(&mut data, child_node + 4, 64);
+    data[child_node + 12] = 1;
+    data[child_node + 40..child_node + 64].fill(0);
+    put16(&mut data, child_node + 48, 24);
+    put16(&mut data, child_node + 52, 3);
+    fs::write(&input, &data).unwrap();
+    let result = run(&["check", path(&input)]);
+    assert!(!result.status.success());
+    assert!(
+        text(&result).contains("repeated child"),
+        "{}",
+        text(&result)
+    );
+}
+
+#[test]
+fn repairs_an_allocated_leaf_without_rewriting_its_parent() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let fixed = scratch.join("fixed.img");
+    let original = image(&input, true, true, false);
+    let result = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(result.status.success(), "{}", text(&result));
+    let patched = fs::read(&fixed).unwrap();
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_eq!(&patched[..INDEX], &original[..INDEX]);
+    assert_eq!(&patched[INDEX + 4096..], &original[INDEX + 4096..]);
+    assert_ne!(
+        &patched[INDEX..INDEX + 4096],
+        &original[INDEX..INDEX + 4096]
+    );
+    let result = run(&["check", path(&fixed), "--json"]);
+    assert!(result.status.success(), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["entries"], 2);
+    assert_eq!(report["index_blocks"], 1);
+}
+
+#[test]
+fn refuses_to_edit_if_the_mft_bitmap_lies_about_a_live_record() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let fixed = scratch.join("fixed.img");
+    let mut original = image(&input, false, true, false);
+    // The MFT bitmap is the second attribute in record 0. Mark a live record as free.
+    original[MFT + 56 + 72 + 24 + 1] &= !(1 << 2);
+    fs::write(&input, &original).unwrap();
+    let result = run(&["check", path(&input)]);
+    assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+    assert!(
+        text(&result).contains("unverified free index target"),
+        "{}",
+        text(&result)
+    );
+    let result = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(!result.status.success());
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn forward_only_check_reports_its_scope_in_json() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    image(&input, false, false, true);
+    let result = run(&[
+        "check",
+        path(&input),
+        "--json",
+        "--forward-only",
+        "--record",
+        "5",
+    ]);
+    assert!(result.status.success(), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["checked_backlinks"], false);
+    assert_eq!(report["entries"], 1);
+    assert_eq!(report["findings"], serde_json::json!([]));
+    let result = run(&["check", path(&input), "--record", "10"]);
+    assert!(!result.status.success());
+    assert!(
+        text(&result).contains("not a live directory"),
+        "{}",
+        text(&result)
+    );
+}
+
+#[test]
+fn handles_untrusted_boot_and_index_geometry() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    for (offset, value, message) in [(64, 0x80, "record size"), (3, b'X', "NTFS")] {
+        let mut data = image(&input, false, false, false);
+        data[offset] = value;
+        fs::write(&input, &data).unwrap();
+        let result = run(&["check", path(&input)]);
+        assert_eq!(result.status.code(), Some(1), "{}", text(&result));
+        assert!(text(&result).contains(message), "{}", text(&result));
+        assert!(!text(&result).contains("panicked"), "{}", text(&result));
+    }
+}
+
+#[test]
+fn existing_scan_list_and_extract_keep_working_on_an_image() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let scan = scratch.join("scan.rntfs");
+    let out = scratch.join("recovered");
+    image(&input, false, false, false);
+    let scanned = run(&[
+        "scan",
+        path(&input),
+        "--scan-file",
+        path(&scan),
+        "--threads",
+        "2",
+    ]);
+    assert!(scanned.status.success(), "{}", text(&scanned));
+    let listed = run(&["list", "--scan-file", path(&scan), "--pattern", "*.txt"]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    assert!(text(&listed).contains("Keep.txt"), "{}", text(&listed));
+    let extracted = run(&[
+        "extract",
+        path(&input),
+        "--scan-file",
+        path(&scan),
+        "--pattern",
+        "Keep.txt",
+        "--no-dirs",
+        "--output",
+        path(&out),
+    ]);
+    assert!(extracted.status.success(), "{}", text(&extracted));
+    assert_eq!(fs::read(out.join("Keep.txt")).unwrap(), b"keep me");
+}
+
+#[test]
+#[ignore = "requires mkntfs, ntfscp, ntfscat, and ntfsls"]
+fn checks_independently_formatted_ntfs_images() {
+    let scratch = Scratch::new();
+    let input = scratch.join("formatted.img");
+    let payload = scratch.join("payload.txt");
+    fs::write(&payload, b"external formatter oracle\n").unwrap();
+    let formatter = std::env::var_os("NTFS_MKNTFS").unwrap_or_else(|| "mkntfs".into());
+    for sector in ["512", "4096"] {
+        fs::File::create(&input)
+            .unwrap()
+            .set_len(32 * 1024 * 1024)
+            .unwrap();
+        let formatted = Command::new(&formatter)
+            .args(["-F", "-Q", "-s", sector, "-c", "4096", path(&input)])
+            .output()
+            .unwrap();
+        assert!(formatted.status.success(), "{}", text(&formatted));
+        let copied = Command::new("ntfscp")
+            .args([path(&input), path(&payload), "/Keep.txt"])
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", text(&copied));
+        let original = fs::read(&input).unwrap();
+        let result = run(&["check", path(&input), "--json"]);
+        assert!(
+            result.status.success(),
+            "{sector}-byte sectors: {}",
+            text(&result)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["index_blocks"], 1);
+        assert_eq!(fs::read(&input).unwrap(), original);
+
+        let damaged = scratch.join(&format!("damaged-{sector}.img"));
+        let repaired = scratch.join(&format!("repaired-{sector}.img"));
+        fs::write(&damaged, original).unwrap();
+        common::inject_stale_alias(&damaged);
+        let result = run(&["check", path(&damaged)]);
+        assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+        assert!(text(&result).contains("stale reference Hush.txt"));
+        let result = run(&["repair-index", path(&damaged), "--output", path(&repaired)]);
+        assert!(
+            result.status.success(),
+            "{sector}-byte sectors: {}",
+            text(&result)
+        );
+
+        let read_back = Command::new("ntfscat")
+            .args([path(&repaired), "/Keep.txt"])
+            .output()
+            .unwrap();
+        assert!(read_back.status.success(), "{}", text(&read_back));
+        assert_eq!(read_back.stdout, b"external formatter oracle\n");
+        for image in [&input, &repaired] {
+            let list = Command::new("ntfsls")
+                .args(["-a", "-s", path(image)])
+                .output()
+                .unwrap();
+            assert!(list.status.success(), "{}", text(&list));
+            assert!(text(&list).contains("Keep.txt"));
+            assert!(!text(&list).contains("Hush.txt"));
+        }
+    }
+}
+
+#[test]
+fn refuses_to_patch_a_cross_linked_index_block() {
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let fixed = scratch.join("fixed.img");
+    image(&input, true, true, false);
+    common::cross_link_index_cluster(&input);
+    let original = fs::read(&input).unwrap();
+    let result = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(!result.status.success());
+    assert!(
+        text(&result).contains("overlaps another attribute"),
+        "{}",
+        text(&result)
+    );
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+}

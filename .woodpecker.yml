@@ -1,0 +1,17 @@
+when:
+  - event: [push, pull_request, manual]
+
+labels:
+  platform: linux/arm64
+  backend: docker
+
+steps:
+  - name: release-tests
+    image: rust:1.94.1-bookworm
+    pull: false
+    commands:
+      - cargo test --release --locked
+      - cargo build --release --locked
+      - apt-get update -qq
+      - apt-get install -y --no-install-recommends ntfs-3g
+      - cargo test --release --locked --test check_images -- --ignored

@@ -23,12 +23,24 @@ pub struct DataRun {
 /// The offset for each run is relative to the previous run's absolute offset.
 /// The first run's offset is absolute (or relative to 0).
 pub fn decode_data_runs(buf: &[u8]) -> Result<Vec<DataRun>, ParseError> {
+    decode_runs(buf, false)
+}
+
+/// Require a complete run list before using it as an on-disk metadata map.
+pub fn decode_data_runs_strict(buf: &[u8]) -> Result<Vec<DataRun>, ParseError> {
+    decode_runs(buf, true)
+}
+
+fn decode_runs(buf: &[u8], strict: bool) -> Result<Vec<DataRun>, ParseError> {
     let mut runs = Vec::new();
     let mut pos = 0;
     let mut prev_offset: i64 = 0;
 
     loop {
         if pos >= buf.len() {
+            if strict {
+                return Err(ParseError::Generic("run list has no terminator".into()));
+            }
             break;
         }
 
@@ -53,6 +65,9 @@ pub fn decode_data_runs(buf: &[u8]) -> Result<Vec<DataRun>, ParseError> {
         pos += length_bytes;
 
         if cluster_count == 0 {
+            if strict {
+                return Err(ParseError::Generic("zero-length data run".into()));
+            }
             // Zero-length run is unusual; skip.
             if offset_bytes > 0 {
                 pos += offset_bytes;
@@ -78,10 +93,15 @@ pub fn decode_data_runs(buf: &[u8]) -> Result<Vec<DataRun>, ParseError> {
             let rel_offset = read_int_le(buf, pos, offset_bytes)?;
             pos += offset_bytes;
 
-            let abs_offset = prev_offset + rel_offset;
+            let abs_offset = prev_offset
+                .checked_add(rel_offset)
+                .ok_or_else(|| ParseError::Generic("data run offset overflow".into()))?;
             prev_offset = abs_offset;
 
             if abs_offset < 0 {
+                if strict {
+                    return Err(ParseError::Generic("negative data run offset".into()));
+                }
                 // Corruption: negative absolute offset. Return what we have
                 // so far — partial results are better than nothing for
                 // fragmented MFTs on corrupted drives.
@@ -181,6 +201,20 @@ fn push_int_le(buf: &mut Vec<u8>, value: i64, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_metadata_runs_reject_partial_or_invalid_mappings() {
+        for invalid in [
+            &[0x11, 4, 8][..], // Missing terminator.
+            &[0x11, 0, 8, 0], // Zero clusters.
+            &[0x11, 4, 0xff, 0], // Negative physical cluster.
+            &[0x11, 4], // Missing physical offset.
+        ] {
+            assert!(decode_data_runs_strict(invalid).is_err());
+        }
+        assert!(decode_data_runs_strict(&[0x11, 4, 8, 0]).is_ok());
+        assert!(decode_data_runs(&[0x11, 4, 8]).is_ok(), "salvage mode can read a partial run list");
+    }
 
     #[test]
     fn test_single_run() {

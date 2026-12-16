@@ -49,7 +49,8 @@ pub fn parse_boot_sector(buf: &[u8]) -> Result<BootSector, ParseError> {
     let mft_record_size = if raw_mft_size > 0 {
         raw_mft_size as u32 * cluster_size
     } else {
-        1u32 << (-raw_mft_size as u32)
+        1u32.checked_shl(u32::from(raw_mft_size.unsigned_abs()))
+            .ok_or_else(|| ParseError::Generic("invalid mft record size".into()))?
     };
 
     // Index record size uses the same encoding.
@@ -57,7 +58,8 @@ pub fn parse_boot_sector(buf: &[u8]) -> Result<BootSector, ParseError> {
     let index_record_size = if raw_index_size > 0 {
         raw_index_size as u32 * cluster_size
     } else {
-        1u32 << (-raw_index_size as u32)
+        1u32.checked_shl(u32::from(raw_index_size.unsigned_abs()))
+            .ok_or_else(|| ParseError::Generic("invalid index record size".into()))?
     };
 
     let volume_serial = read_u64_le(buf, 0x48)?;

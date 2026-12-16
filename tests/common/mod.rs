@@ -1,0 +1,311 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const MFT: usize = 4096;
+pub const RECORD: usize = 1024;
+pub const INDEX: usize = 6 * 4096;
+const CLUSTER: usize = 4096;
+const IN_USE: u16 = 1;
+
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new() -> Self {
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ntfs-recover-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn put16(buf: &mut [u8], pos: usize, val: u16) {
+    buf[pos..pos + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+pub fn put32(buf: &mut [u8], pos: usize, val: u32) {
+    buf[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+fn put64(buf: &mut [u8], pos: usize, val: u64) {
+    buf[pos..pos + 8].copy_from_slice(&val.to_le_bytes());
+}
+
+fn reference(number: u64, sequence: u64) -> u64 {
+    number | (sequence << 48)
+}
+
+fn resident(kind: u32, name: &str, data: &[u8]) -> Vec<u8> {
+    let offset = (24 + name.len() * 2).next_multiple_of(8);
+    let length = (offset + data.len()).next_multiple_of(8);
+    let mut attr = vec![0; length];
+    put32(&mut attr, 0, kind);
+    put32(&mut attr, 4, length as u32);
+    attr[9] = name.len() as u8;
+    put16(&mut attr, 10, 24);
+    put32(&mut attr, 16, data.len() as u32);
+    put16(&mut attr, 20, offset as u16);
+    for (i, ch) in name.encode_utf16().enumerate() {
+        put16(&mut attr, 24 + i * 2, ch);
+    }
+    attr[offset..offset + data.len()].copy_from_slice(data);
+    attr
+}
+
+fn nonresident(kind: u32, name: &str, cluster: u8, count: u8) -> Vec<u8> {
+    let offset = 64 + name.len() * 2;
+    let length = (offset + 4).next_multiple_of(8);
+    let mut attr = vec![0; length];
+    put32(&mut attr, 0, kind);
+    put32(&mut attr, 4, length as u32);
+    attr[8] = 1;
+    attr[9] = name.len() as u8;
+    put16(&mut attr, 10, 64);
+    put64(&mut attr, 24, u64::from(count - 1));
+    put16(&mut attr, 32, offset as u16);
+    for field in [40, 48, 56] {
+        put64(&mut attr, field, u64::from(count) * CLUSTER as u64);
+    }
+    for (i, ch) in name.encode_utf16().enumerate() {
+        put16(&mut attr, 64 + i * 2, ch);
+    }
+    attr[offset..offset + 4].copy_from_slice(&[0x11, count, cluster, 0]);
+    attr
+}
+
+fn protect(buf: &mut [u8], offset: usize) {
+    let sector_count = buf.len() / 512;
+    put16(buf, 4, offset as u16);
+    put16(buf, 6, (sector_count + 1) as u16);
+    put16(buf, offset, 0x4321);
+    for n in 1..=sector_count {
+        let tail = n * 512 - 2;
+        let original = u16::from_le_bytes(buf[tail..tail + 2].try_into().unwrap());
+        put16(buf, offset + n * 2, original);
+        put16(buf, tail, 0x4321);
+    }
+}
+
+fn record(disk: &mut [u8], number: usize, seq: u16, flags: u16, attrs: &[Vec<u8>]) {
+    let offset = MFT + number * RECORD;
+    let buf = &mut disk[offset..offset + RECORD];
+    buf[..4].copy_from_slice(b"FILE");
+    put16(buf, 16, seq);
+    put16(buf, 18, 1);
+    put16(buf, 20, 56);
+    put16(buf, 22, flags);
+    put32(buf, 28, RECORD as u32);
+    put32(buf, 44, number as u32);
+    let mut cursor = 56;
+    for (id, attr) in attrs.iter().enumerate() {
+        buf[cursor..cursor + attr.len()].copy_from_slice(attr);
+        put16(buf, cursor + 14, id as u16);
+        cursor += attr.len();
+    }
+    put32(buf, cursor, u32::MAX);
+    put32(buf, 24, (cursor + 8) as u32);
+    protect(buf, 48);
+}
+
+fn filename(name: &str) -> Vec<u8> {
+    let raw: Vec<_> = name.encode_utf16().collect();
+    let mut data = vec![0; 66 + raw.len() * 2];
+    put64(&mut data, 0, reference(5, 5));
+    data[64] = raw.len() as u8;
+    data[65] = 1;
+    for (i, unit) in raw.into_iter().enumerate() {
+        put16(&mut data, 66 + i * 2, unit);
+    }
+    data
+}
+
+fn entry(number: u64, sequence: u64, name: &str) -> Vec<u8> {
+    let key = filename(name);
+    let size = (16 + key.len()).next_multiple_of(8);
+    let mut result = vec![0; size];
+    put64(&mut result, 0, reference(number, sequence));
+    put16(&mut result, 8, size as u16);
+    put16(&mut result, 10, key.len() as u16);
+    result[16..16 + key.len()].copy_from_slice(&key);
+    result
+}
+
+fn node(buf: &mut [u8], first: usize, entries: &[Vec<u8>], child: Option<u64>) {
+    let mut cursor = first;
+    for entry in entries {
+        buf[cursor..cursor + entry.len()].copy_from_slice(entry);
+        cursor += entry.len();
+    }
+    let tail = if child.is_some() { 24 } else { 16 };
+    put16(buf, cursor + 8, tail as u16);
+    put16(buf, cursor + 12, if child.is_some() { 3 } else { 2 });
+    if let Some(vcn) = child {
+        buf[12] = 1;
+        put64(buf, cursor + 16, vcn);
+    }
+    put32(buf, 0, first as u32);
+    put32(buf, 4, (cursor + tail) as u32);
+    put32(buf, 8, buf.len() as u32);
+}
+
+pub fn image(path: &Path, external: bool, stale: bool, missing: bool) -> Vec<u8> {
+    let mut disk = vec![0u8; 16 * CLUSTER];
+    disk[3..11].copy_from_slice(b"NTFS    ");
+    put16(&mut disk, 11, 512);
+    disk[13] = 8;
+    let sectors = disk.len() as u64 / 512;
+    put64(&mut disk, 40, sectors - 1);
+    put64(&mut disk, 48, 1);
+    put64(&mut disk, 56, 5);
+    disk[64] = (-10i8) as u8;
+    disk[68] = 1;
+    put64(&mut disk, 72, 0x0123456789abcdef);
+    put16(&mut disk, 510, 0xaa55);
+    record(
+        &mut disk,
+        0,
+        1,
+        IN_USE,
+        &[
+            nonresident(0x80, "", 1, 4),
+            resident(0xb0, "", &[0x29, 0x05]),
+        ],
+    );
+    record(&mut disk, 3, 3, IN_USE, &[resident(0x70, "", &[0; 12])]);
+    let mut entries = vec![];
+    if stale {
+        // Record 10 was reused for a different name with sequence 2.
+        entries.push(entry(10, 1, "._sample.mkv"));
+    }
+    entries.push(entry(8, 4, "Keep.txt"));
+    if !missing {
+        entries.push(entry(10, 2, "Other.txt"));
+    }
+    let root_node_len = if external {
+        40
+    } else {
+        32 + entries.iter().map(Vec::len).sum::<usize>()
+    };
+    let mut root = vec![0; 16 + root_node_len];
+    put32(&mut root, 0, 0x30);
+    put32(&mut root, 4, 1);
+    put32(&mut root, 8, CLUSTER as u32);
+    root[12] = 1;
+    let mut attrs = vec![];
+    if external {
+        node(&mut root[16..], 16, &[], Some(0));
+        let block = &mut disk[INDEX..INDEX + CLUSTER];
+        block[..4].copy_from_slice(b"INDX");
+        node(&mut block[24..], 40, &entries, None);
+        protect(block, 40);
+        attrs.extend([
+            nonresident(0xa0, "$I30", (INDEX / CLUSTER) as u8, 1),
+            resident(0xb0, "$I30", &[1]),
+        ]);
+    } else {
+        node(&mut root[16..], 16, &entries, None);
+    }
+    attrs.insert(0, resident(0x90, "$I30", &root));
+    record(&mut disk, 5, 5, IN_USE | 2, &attrs);
+    record(
+        &mut disk,
+        8,
+        4,
+        IN_USE,
+        &[
+            resident(0x30, "", &filename("Keep.txt")),
+            resident(0x80, "", b"keep me"),
+        ],
+    );
+    record(
+        &mut disk,
+        10,
+        2,
+        IN_USE,
+        &[resident(0x30, "", &filename("Other.txt"))],
+    );
+    fs::write(path, &disk).unwrap();
+    disk
+}
+
+pub fn cross_link_index_cluster(path: &Path) {
+    let mut disk = fs::read(path).unwrap();
+    record(
+        &mut disk,
+        10,
+        2,
+        IN_USE,
+        &[
+            resident(0x30, "", &filename("Other.txt")),
+            nonresident(0x80, "", (INDEX / CLUSTER) as u8, 1),
+        ],
+    );
+    fs::write(path, disk).unwrap();
+}
+
+/// Insert a stale alias before Keep.txt in an index created by mkntfs/ntfscp.
+pub fn inject_stale_alias(path: &Path) {
+    let mut disk = fs::read(path).unwrap();
+    let existing: Vec<_> = "Keep.txt"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let ghost: Vec<_> = "Hush.txt"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let (block, _) = disk
+        .chunks_exact_mut(CLUSTER)
+        .enumerate()
+        .find(|(_, block)| {
+            block.starts_with(b"INDX")
+                && block.windows(existing.len()).any(|bytes| bytes == existing)
+        })
+        .expect("formatter's root INDX with Keep.txt");
+    let bytes = &mut disk[block * CLUSTER..][..CLUSTER];
+    let word = |buf: &[u8], pos| u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap());
+    let dword = |buf: &[u8], pos| u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+    let usa = usize::from(word(bytes, 4));
+    assert_eq!(word(bytes, 6), 9);
+    for sector in 1..=8 {
+        let tail = sector * 512 - 2;
+        assert_eq!(word(bytes, tail), word(bytes, usa));
+        let original = word(bytes, usa + sector * 2);
+        put16(bytes, tail, original);
+    }
+    let end = 24 + dword(bytes, 28) as usize;
+    let mut cursor = 24 + dword(bytes, 24) as usize;
+    let entry = loop {
+        assert!(cursor < end, "Keep.txt missing from decoded INDX");
+        let len = usize::from(word(bytes, cursor + 8));
+        assert!(len >= 16 && cursor + len <= end);
+        let name = cursor + 16 + 66;
+        if name + existing.len() <= cursor + len && bytes[name..name + existing.len()] == existing {
+            break bytes[cursor..cursor + len].to_vec();
+        }
+        cursor += len;
+    };
+    let mut stale = entry;
+    let sequence = word(&stale, 6);
+    put16(&mut stale, 6, if sequence == 1 { 2 } else { 1 });
+    stale[82..82 + ghost.len()].copy_from_slice(&ghost);
+    bytes.copy_within(cursor..end, cursor + stale.len());
+    bytes[cursor..cursor + stale.len()].copy_from_slice(&stale);
+    put32(bytes, 28, (end + stale.len() - 24) as u32);
+    protect(bytes, usa);
+    fs::write(path, disk).unwrap();
+}

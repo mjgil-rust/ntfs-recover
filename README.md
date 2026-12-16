@@ -70,6 +70,41 @@ sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --no-dirs
 sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --include-deleted
 ```
 
+### Check and repair a directory index
+
+`check` reads the selected directory's NTFS `$I30` index and compares it with
+the live MFT. By default it checks directory record 5 (the volume root).
+Use `--record` with the MFT number of a different directory. Supply a partition
+image or, on macOS, the raw partition device of a connected NTFS drive. Use
+an unmounted volume for a consistent diagnostic. `--forward-only` skips the MFT
+backlink scan and checks only names present in the index.
+
+```sh
+rust-ntfs-recover check partition.img
+rust-ntfs-recover check partition.img --record 5 --json
+sudo rust-ntfs-recover check /dev/rdiskNsM --record 5 --forward-only
+```
+
+Replace the example device and record with the ones for your volume. Exit
+status 0 means the selected checks passed, 2 means inconsistencies were
+reported, and 1 means the volume could not be checked (for example, an unreadable
+record or invalid index block).
+
+`repair-index` previews removal of confirmed stale references in a single
+index leaf. It supports a resident leaf or an allocated leaf that retains at
+least one entry after the edit. With `--output`, it copies the partition image
+and publishes the output only after rechecking the repaired directory. The output
+must be a new file with enough free space for a full copy.
+
+```sh
+rust-ntfs-recover repair-index partition.img --record 5
+rust-ntfs-recover repair-index partition.img --record 5 --output repaired.img
+```
+
+The repair requires a complete MFT backlink check. Unreadable metadata, missing
+live links, corrupt index blocks, and changes that would require rebuilding the
+tree need a different repair. Physical devices support checking only.
+
 ### Repair the MFT (make volume mountable again)
 
 The `--reconstruct` flag tells the repairer to build a new data run list from

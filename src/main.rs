@@ -1,3 +1,5 @@
+mod check_volume;
+mod directory_index;
 #[allow(dead_code)]
 mod extractor;
 #[allow(dead_code)]
@@ -54,6 +56,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Check an NTFS directory index without writing to the volume.
+    Check {
+        /// NTFS partition image or macOS partition device.
+        source: PathBuf,
+        /// MFT directory record number (5 is the root directory).
+        #[arg(long, default_value_t = 5)]
+        record: u64,
+        /// Skip scanning the MFT for missing index entries.
+        #[arg(long)]
+        forward_only: bool,
+        /// Print findings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview removal of stale index leaf entries, or repair an image copy.
+    RepairIndex {
+        /// NTFS partition image.
+        source: PathBuf,
+        /// MFT directory record number (5 is the root directory).
+        #[arg(long, default_value_t = 5)]
+        record: u64,
+        /// Write a verified new image. Omit to preview.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
     /// Scan disk for MFT records.
     Scan {
         /// Path to raw device or disk image.
@@ -164,6 +193,18 @@ fn main() -> Result<()> {
         .init();
 
     match cli.command {
+        Commands::Check { source, record, forward_only, json } => {
+            let report = directory_index::check(&source, record, forward_only)?;
+            report.print(json)?;
+            if !report.findings.is_empty() {
+                std::process::exit(2);
+            }
+        }
+
+        Commands::RepairIndex { source, record, output } => {
+            directory_index::repair_copy(&source, record, output.as_deref())?;
+        }
+
         Commands::Scan { device } => {
             let device_path = PathBuf::from(&device);
             info!("Starting scan of {}", device_path.display());

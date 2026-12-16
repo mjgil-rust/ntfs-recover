@@ -1,0 +1,644 @@
+//! Strict metadata reads for checking. The recovery scanner may salvage partial records.
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+
+use crate::parser::attribute_list::parse_attribute_list;
+use crate::parser::attributes::{
+    parse_attribute, Attribute, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_END,
+};
+use crate::parser::boot_sector::{parse_boot_sector, BootSector};
+use crate::parser::data_runs::{decode_data_runs_strict, DataRun};
+use crate::parser::error::{read_u16_le, read_u32_le};
+use crate::parser::fixup::apply_fixup_array;
+use crate::parser::mft_record::{parse_mft_record_header, MftRecordHeader};
+
+pub const ATTR_BITMAP: u32 = 0xb0;
+pub const RECORD_MASK: u64 = (1 << 48) - 1;
+// NTFS protects each 512-byte transfer unit, even on 4 KiB logical sectors.
+const UPDATE_STRIDE: usize = 512;
+const MFT_BITMAP_LIMIT: u64 = 64 * 1024 * 1024;
+const ATTRIBUTE_LIST_LIMIT: u64 = 16 * 1024 * 1024;
+
+pub struct Volume {
+    file: File,
+    device_block: u64,
+    bytes: u64,
+    pub boot: BootSector,
+    mft: Stream,
+    allocated: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Stream {
+    runs: Vec<DataRun>,
+    mapped: u64,
+    initialized: u64,
+}
+
+pub struct Record {
+    pub bytes: Vec<u8>,
+    pub header: MftRecordHeader,
+    pub attrs: Vec<Attribute>,
+}
+
+impl Record {
+    fn parse(mut bytes: Vec<u8>) -> Result<Self> {
+        let header = parse_mft_record_header(&bytes)?;
+        let first = usize::from(header.first_attribute_offset);
+        let used = header.real_size as usize;
+        ensure!(
+            first >= 48 && first.is_multiple_of(8) && first < used && used <= bytes.len(),
+            "invalid FILE record bounds"
+        );
+        ensure!(
+            header.allocated_size as usize == bytes.len(),
+            "invalid FILE record allocation"
+        );
+        strict_fixups(&mut bytes, 48, first)?;
+        let mut offset = first;
+        let mut attrs = Vec::new();
+        loop {
+            if read_u32_le(&bytes[..used], offset)? == ATTR_END {
+                break;
+            }
+            let attr = parse_attribute(&bytes[..used], offset)?;
+            let length = attr.header.length as usize;
+            let end = offset + length;
+            let minimum = if attr.header.non_resident { 64 } else { 24 };
+            ensure!(
+                length >= minimum && length.is_multiple_of(8) && end <= used,
+                "invalid attribute bounds at {offset:#x}"
+            );
+            if attr.header.name_length != 0 {
+                let name_offset = usize::from(attr.header.name_offset);
+                ensure!(
+                    name_offset >= minimum
+                        && name_offset + usize::from(attr.header.name_length) * 2 <= length,
+                    "invalid attribute name bounds"
+                );
+            }
+            if let Some(resident) = &attr.resident {
+                let start = usize::from(resident.content_offset);
+                ensure!(
+                    start >= minimum && start + resident.content_length as usize <= length,
+                    "invalid resident attribute bounds"
+                );
+            }
+            attrs.push(attr);
+            offset = end;
+        }
+        Ok(Self {
+            bytes,
+            header,
+            attrs,
+        })
+    }
+
+    pub fn named<'a>(&'a self, kind: u32, name: &str) -> Result<Option<&'a Attribute>> {
+        let mut matches = self.attrs.iter().filter(|a| {
+            a.header.attr_type == kind
+                && usize::from(a.header.name_length) == name.len()
+                && name.bytes().enumerate().all(|(i, ch)| {
+                    let pos = a.header.record_offset + usize::from(a.header.name_offset) + i * 2;
+                    self.bytes[pos..pos + 2] == [ch, 0]
+                })
+        });
+        let first = matches.next();
+        ensure!(
+            matches.next().is_none(),
+            "duplicate {name} attribute {kind:#x}"
+        );
+        Ok(first)
+    }
+
+    pub fn resident<'a>(&'a self, attr: &Attribute) -> Result<&'a [u8]> {
+        attr.resident_content(&self.bytes)
+            .context("expected resident attribute")
+    }
+
+    pub fn reference(&self, number: u64) -> u64 {
+        number | (u64::from(self.header.sequence_number) << 48)
+    }
+}
+
+/// Validate the protection array before using the recovery parser's fixup routine.
+pub fn strict_fixups(bytes: &mut [u8], minimum: usize, limit: usize) -> Result<()> {
+    let sector = UPDATE_STRIDE;
+    let offset = usize::from(read_u16_le(bytes, 4)?);
+    let count = usize::from(read_u16_le(bytes, 6)?);
+    ensure!(
+        bytes.len().is_multiple_of(sector)
+            && count == bytes.len() / sector + 1
+            && offset >= minimum
+            && offset.is_multiple_of(2)
+            && offset + count * 2 <= limit.min(sector - 2),
+        "invalid update sequence (fixup) bounds"
+    );
+    apply_fixup_array(bytes, offset, count, sector)?;
+    Ok(())
+}
+
+/// Restore the update sequence trailers after editing a validated record.
+pub fn protect_record(bytes: &mut [u8]) -> Result<()> {
+    let sector = UPDATE_STRIDE;
+    let offset = usize::from(read_u16_le(bytes, 4)?);
+    let count = usize::from(read_u16_le(bytes, 6)?);
+    let sequence = match read_u16_le(bytes, offset)?.wrapping_add(1) {
+        0 | 0xffff => 1,
+        value => value,
+    };
+    bytes[offset..offset + 2].copy_from_slice(&sequence.to_le_bytes());
+    for n in 1..count {
+        let tail = n * sector - 2;
+        let word = read_u16_le(bytes, tail)?;
+        let pos = offset + n * 2;
+        bytes[pos..pos + 2].copy_from_slice(&word.to_le_bytes());
+        bytes[tail..tail + 2].copy_from_slice(&sequence.to_le_bytes());
+    }
+    Ok(())
+}
+
+impl Stream {
+    fn append(&mut self, record: &Record, attr: &Attribute, boot: &BootSector) -> Result<()> {
+        let desc = attr
+            .non_resident
+            .as_ref()
+            .context("expected nonresident stream")?;
+        let cluster = u64::from(boot.cluster_size);
+        ensure!(
+            attr.header.flags == 0
+                && desc.compression_unit == 0
+                && desc.start_vcn == self.mapped / cluster,
+            "unsupported stream flags or noncontiguous extent"
+        );
+        let minimum = if attr.header.name_length == 0 {
+            64
+        } else {
+            usize::from(attr.header.name_offset) + usize::from(attr.header.name_length) * 2
+        };
+        ensure!(
+            usize::from(desc.data_runs_offset) >= minimum,
+            "invalid run list offset"
+        );
+        let runs = decode_data_runs_strict(
+            attr.data_run_bytes(&record.bytes)
+                .context("missing run list")?,
+        )?;
+        let max_clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+        let mut count = 0u64;
+        for run in &runs {
+            ensure!(
+                !run.is_sparse
+                    && run.cluster_offset != 0
+                    && run.cluster_offset <= max_clusters
+                    && run.cluster_count <= max_clusters - run.cluster_offset,
+                "invalid or sparse metadata run"
+            );
+            count = count
+                .checked_add(run.cluster_count)
+                .context("stream size overflow")?;
+        }
+        ensure!(
+            count != 0
+                && desc
+                    .end_vcn
+                    .checked_sub(desc.start_vcn)
+                    .and_then(|n| n.checked_add(1))
+                    == Some(count),
+            "run list does not cover its declared VCN range"
+        );
+        if desc.start_vcn == 0 {
+            ensure!(
+                desc.initialized_size <= desc.real_size
+                    && desc.real_size <= desc.allocated_size
+                    && desc.allocated_size <= max_clusters * cluster,
+                "invalid stream sizes"
+            );
+            self.initialized = desc.initialized_size;
+        }
+        self.mapped = self
+            .mapped
+            .checked_add(count * cluster)
+            .context("stream size overflow")?;
+        ensure!(
+            self.mapped <= max_clusters * cluster,
+            "metadata stream exceeds the volume"
+        );
+        self.runs.extend(runs);
+        Ok(())
+    }
+
+    pub fn single(record: &Record, attr: &Attribute, boot: &BootSector) -> Result<Self> {
+        let mut result = Self::default();
+        result.append(record, attr, boot)?;
+        result.complete()?;
+        Ok(result)
+    }
+
+    fn complete(&self) -> Result<()> {
+        ensure!(
+            self.initialized <= self.mapped,
+            "missing nonresident stream extents"
+        );
+        let mut physical: Vec<_> = self.runs.iter().collect();
+        physical.sort_unstable_by_key(|run| run.cluster_offset);
+        ensure!(
+            !physical.windows(2).any(|pair| {
+                pair[0].cluster_offset + pair[0].cluster_count > pair[1].cluster_offset
+            }),
+            "overlapping metadata runs"
+        );
+        Ok(())
+    }
+
+    pub fn len(&self) -> u64 {
+        self.initialized
+    }
+
+    fn ranges(&self, cluster: u64, mut offset: u64, len: usize) -> Result<Vec<(u64, usize)>> {
+        ensure!(
+            offset
+                .checked_add(len as u64)
+                .is_some_and(|end| { end <= self.initialized.min(self.mapped) }),
+            "metadata read beyond the mapped and initialized stream"
+        );
+        let mut remaining = len;
+        let mut ranges = Vec::new();
+        for run in &self.runs {
+            let run_size = run.cluster_count * cluster;
+            if offset >= run_size {
+                offset -= run_size;
+                continue;
+            }
+            let count = remaining.min((run_size - offset).try_into().unwrap_or(usize::MAX));
+            ranges.push((run.cluster_offset * cluster + offset, count));
+            remaining -= count;
+            if remaining == 0 {
+                break;
+            }
+            offset = 0;
+        }
+        ensure!(remaining == 0, "metadata stream has missing runs");
+        Ok(ranges)
+    }
+}
+
+impl Volume {
+    pub fn open(mut file: File) -> Result<Self> {
+        let (bytes, device_block) = geometry(&file)?;
+        let mut boot_bytes = vec![0; device_block.max(512) as usize];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut boot_bytes)
+            .context("read NTFS boot sector")?;
+        let boot = parse_boot_sector(&boot_bytes)?;
+        let sector = u64::from(boot.bytes_per_sector);
+        let cluster = u64::from(boot.cluster_size);
+        let volume_bytes = boot
+            .total_sectors
+            .checked_mul(sector)
+            .context("volume size overflow")?;
+        ensure!(
+            matches!(sector, 512 | 1024 | 2048 | 4096)
+                && cluster.is_power_of_two()
+                && cluster >= sector
+                && volume_bytes <= bytes
+                && boot.mft_start_cluster != 0
+                && boot.mft_start_cluster < volume_bytes / cluster,
+            "invalid NTFS volume geometry"
+        );
+        for record in [boot.mft_record_size, boot.index_record_size] {
+            ensure!(
+                record.is_power_of_two() && record >= UPDATE_STRIDE as u32 && record <= 65536,
+                "unsupported NTFS record geometry"
+            );
+        }
+        let start = boot.mft_start_cluster * cluster;
+        let record_size = boot.mft_record_size as usize;
+        let mut volume = Self {
+            file,
+            device_block,
+            bytes,
+            boot,
+            mft: Stream::default(),
+            allocated: Vec::new(),
+        };
+        let mut bytes = vec![0; record_size];
+        volume.read_at(start, &mut bytes)?;
+        let base = Record::parse(bytes).context("invalid MFT record 0")?;
+        ensure!(
+            base.header.is_in_use() && base.header.base_record_reference == 0,
+            "invalid MFT base record"
+        );
+        let data = base
+            .named(ATTR_DATA, "")?
+            .context("MFT DATA stream missing")?;
+        let mut mft = Stream::default();
+        mft.append(&base, data, &volume.boot)?;
+        if mft.initialized > mft.mapped {
+            let attr = base
+                .named(ATTR_ATTRIBUTE_LIST, "")?
+                .context("MFT extension list missing")?;
+            let bytes = volume.attribute_bytes(&base, attr, ATTRIBUTE_LIST_LIMIT)?;
+            let mut entries = parse_attribute_list(&bytes)?;
+            entries.retain(|entry| {
+                entry.attr_type == ATTR_DATA && entry.name_length == 0 && entry.start_vcn != 0
+            });
+            entries.sort_unstable_by_key(|entry| entry.start_vcn);
+            for entry in entries {
+                let mut bytes = vec![0; record_size];
+                let offset = entry
+                    .mft_record_number
+                    .checked_mul(record_size as u64)
+                    .context("MFT extension offset overflow")?;
+                volume.read_stream(&mft, offset, &mut bytes)?;
+                let ext = Record::parse(bytes).context("invalid MFT extension")?;
+                ensure!(
+                    ext.header.is_in_use()
+                        && ext.header.base_record_reference == base.reference(0)
+                        && ext.reference(entry.mft_record_number) == entry.mft_reference,
+                    "incorrect MFT extension reference"
+                );
+                let attribute = ext
+                    .attrs
+                    .iter()
+                    .find(|attr| {
+                        attr.header.attr_type == ATTR_DATA
+                            && attr.header.name_length == 0
+                            && attr.header.attribute_id == entry.attribute_id
+                            && attr
+                                .non_resident
+                                .as_ref()
+                                .is_some_and(|nr| nr.start_vcn == entry.start_vcn)
+                    })
+                    .context("MFT extension data attribute missing")?;
+                mft.append(&ext, attribute, &volume.boot)?;
+            }
+        }
+        mft.complete()?;
+        ensure!(
+            mft.len().is_multiple_of(record_size as u64),
+            "partial initialized MFT record"
+        );
+        ensure!(
+            mft.ranges(cluster, 0, record_size)? == [(start, record_size)],
+            "MFT mapping does not match the boot sector"
+        );
+        volume.mft = mft;
+        let bitmap = base
+            .named(ATTR_BITMAP, "")?
+            .context("MFT allocation bitmap missing")?;
+        volume.allocated = volume.attribute_bytes(&base, bitmap, MFT_BITMAP_LIMIT)?;
+        ensure!(
+            volume.allocated.len() as u64 * 8 >= volume.record_count() && volume.occupied(0),
+            "invalid MFT bitmap"
+        );
+        Ok(volume)
+    }
+
+    pub fn occupied(&self, number: u64) -> bool {
+        bit(&self.allocated, number)
+    }
+
+    pub fn record_count(&self) -> u64 {
+        self.mft.len() / u64::from(self.boot.mft_record_size)
+    }
+
+    pub fn record_ranges(&self, number: u64) -> Result<Vec<(u64, usize)>> {
+        ensure!(
+            number < self.record_count(),
+            "MFT record {number} outside initialized table"
+        );
+        let size = self.boot.mft_record_size as usize;
+        self.mft.ranges(
+            u64::from(self.boot.cluster_size),
+            number * size as u64,
+            size,
+        )
+    }
+
+    pub fn raw_record(&mut self, number: u64) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; self.boot.mft_record_size as usize];
+        let mut cursor = 0;
+        for (physical, count) in self.record_ranges(number)? {
+            self.read_at(physical, &mut bytes[cursor..cursor + count])?;
+            cursor += count;
+        }
+        Ok(bytes)
+    }
+
+    pub fn record(&mut self, number: u64) -> Result<Record> {
+        let bytes = self
+            .raw_record(number)
+            .with_context(|| format!("read MFT record {number}"))?;
+        let record = Record::parse(bytes).with_context(|| format!("parse MFT record {number}"))?;
+        ensure!(
+            record.header.is_in_use() == self.occupied(number),
+            "MFT bitmap and record {number} disagree"
+        );
+        Ok(record)
+    }
+
+    pub fn stream_ranges(
+        &self,
+        stream: &Stream,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<(u64, usize)>> {
+        stream.ranges(u64::from(self.boot.cluster_size), offset, len)
+    }
+
+    pub fn verify_free(&mut self, number: u64) -> Result<()> {
+        ensure!(!self.occupied(number), "MFT record is allocated");
+        let bytes = self.raw_record(number)?;
+        if !bytes.iter().all(|byte| *byte == 0) {
+            let record = Record::parse(bytes)?;
+            ensure!(!record.header.is_in_use(), "MFT bitmap and record disagree");
+        }
+        Ok(())
+    }
+
+    pub fn visit_records(
+        &mut self,
+        mut visit: impl FnMut(&mut Self, u64, Result<Record>),
+    ) -> Result<()> {
+        let size = self.boot.mft_record_size as usize;
+        let batch = (1024 * 1024 / size) as u64;
+        let mut buffer = vec![0; batch as usize * size];
+        for first in (0..self.record_count()).step_by(batch as usize) {
+            let end = (first + batch).min(self.record_count());
+            if !(first..end).any(|number| self.occupied(number)) {
+                continue;
+            }
+            let bytes = &mut buffer[..(end - first) as usize * size];
+            let mut position = 0;
+            let ranges = self.stream_ranges(&self.mft, first * size as u64, bytes.len())?;
+            let mut complete = true;
+            for (offset, count) in ranges {
+                if self
+                    .read_at(offset, &mut bytes[position..position + count])
+                    .is_err()
+                {
+                    complete = false;
+                    break;
+                }
+                position += count;
+            }
+            for number in first..end {
+                if !self.occupied(number) {
+                    continue;
+                }
+                let result = if complete {
+                    let offset = (number - first) as usize * size;
+                    Record::parse(bytes[offset..offset + size].to_vec()).and_then(|rec| {
+                        ensure!(rec.header.is_in_use(), "MFT bitmap and record disagree");
+                        Ok(rec)
+                    })
+                } else {
+                    // Isolate read failures so a bad sector does not hide adjacent records.
+                    self.record(number)
+                };
+                visit(self, number, result);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_stream(&mut self, stream: &Stream, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let mut cursor = 0;
+        for (physical, count) in
+            stream.ranges(u64::from(self.boot.cluster_size), offset, bytes.len())?
+        {
+            self.read_at(physical, &mut bytes[cursor..cursor + count])?;
+            cursor += count;
+        }
+        Ok(())
+    }
+
+    pub fn attribute_bytes(
+        &mut self,
+        record: &Record,
+        attr: &Attribute,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        if !attr.header.non_resident {
+            return Ok(record.resident(attr)?.to_vec());
+        }
+        let stream = Stream::single(record, attr, &self.boot)?;
+        ensure!(
+            stream.len() <= limit,
+            "metadata stream exceeds the {limit}-byte inspection limit"
+        );
+        let mut bytes = vec![0; stream.len() as usize];
+        self.read_stream(&stream, 0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .context("disk offset overflow")?;
+        ensure!(end <= self.bytes, "disk read outside the partition");
+        let block = self.device_block;
+        if offset.is_multiple_of(block) && end.is_multiple_of(block) {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(bytes)?;
+        } else {
+            let start = offset / block * block;
+            let rounded_end = end.div_ceil(block) * block;
+            let mut buffer = vec![0; (rounded_end - start) as usize];
+            self.file.seek(SeekFrom::Start(start))?;
+            self.file.read_exact(&mut buffer)?;
+            let prefix = (offset - start) as usize;
+            bytes.copy_from_slice(&buffer[prefix..prefix + bytes.len()]);
+        }
+        Ok(())
+    }
+}
+
+pub fn bit(bitmap: &[u8], number: u64) -> bool {
+    usize::try_from(number / 8)
+        .ok()
+        .and_then(|i| bitmap.get(i))
+        .is_some_and(|byte| byte & (1 << (number % 8)) != 0)
+}
+
+pub fn open_source(path: &Path) -> Result<File> {
+    let meta = path
+        .metadata()
+        .with_context(|| format!("inspect {}", path.display()))?;
+    // Avoid opening a FIFO or another special file that cannot be used as a volume.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_char_device() || meta.file_type().is_block_device() {
+            let canonical = path.canonicalize()?;
+            let name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let partition = name
+                .strip_prefix("rdisk")
+                .or_else(|| name.strip_prefix("disk"))
+                .and_then(|suffix| suffix.split_once('s'));
+            ensure!(
+                canonical.parent() == Some(Path::new("/dev"))
+                    && partition.is_some_and(|(disk, slice)| {
+                        !disk.is_empty()
+                            && !slice.is_empty()
+                            && disk
+                                .bytes()
+                                .chain(slice.bytes())
+                                .all(|b| b.is_ascii_digit())
+                    }),
+                "specify an NTFS partition device, such as /dev/rdiskNsM"
+            );
+            return Ok(File::open(canonical)?);
+        }
+    }
+    ensure!(meta.is_file(), "specify a regular NTFS partition image");
+    Ok(File::open(path)?)
+}
+
+fn geometry(file: &File) -> Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    if meta.is_file() {
+        return Ok((meta.len(), 1));
+    }
+    #[cfg(target_os = "macos")]
+    return macos_geometry(file);
+    #[cfg(not(target_os = "macos"))]
+    anyhow::bail!("physical partition checks are supported on macOS")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_geometry(file: &File) -> Result<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::{c_int, c_ulong};
+
+    extern "C" {
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    // Darwin sys/disk.h DKIOCGETBLOCKSIZE and DKIOCGETBLOCKCOUNT.
+    const BLOCK_SIZE: c_ulong = 0x40046418;
+    const BLOCK_COUNT: c_ulong = 0x40086419;
+    let mut size = 0u32;
+    let mut count = 0u64;
+    // The kernel writes a u32/u64 respectively to these writable pointers.
+    if unsafe { ioctl(file.as_raw_fd(), BLOCK_SIZE, &mut size as *mut u32) } == -1
+        || unsafe { ioctl(file.as_raw_fd(), BLOCK_COUNT, &mut count as *mut u64) } == -1
+    {
+        return Err(std::io::Error::last_os_error()).context("read macOS device geometry");
+    }
+    ensure!(
+        matches!(size, 512 | 1024 | 2048 | 4096),
+        "unsupported device block size {size}"
+    );
+    let bytes = count
+        .checked_mul(u64::from(size))
+        .context("device size overflow")?;
+    Ok((bytes, u64::from(size)))
+}
