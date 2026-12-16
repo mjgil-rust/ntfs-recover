@@ -523,11 +523,15 @@ impl Volume {
         Ok(bytes)
     }
 
-    pub fn record(&mut self, number: u64) -> Result<Record> {
+    pub fn file_record(&mut self, number: u64) -> Result<Record> {
         let bytes = self
             .raw_record(number)
             .with_context(|| format!("read MFT record {number}"))?;
-        let record = Record::parse(bytes).with_context(|| format!("parse MFT record {number}"))?;
+        Record::parse(bytes).with_context(|| format!("parse MFT record {number}"))
+    }
+
+    pub fn record(&mut self, number: u64) -> Result<Record> {
+        let record = self.file_record(number)?;
         if let Some(occupied) = self.occupied(number) {
             ensure!(
                 record.header.is_in_use() == occupied,
@@ -559,6 +563,7 @@ impl Volume {
         Ok(())
     }
 
+    /// Visit bitmap-allocated FILE records, even when their headers say they are unused.
     pub fn visit_records(
         &mut self,
         mut visit: impl FnMut(&mut Self, u64, Result<Record>),
@@ -595,13 +600,10 @@ impl Volume {
                 }
                 let result = if complete {
                     let offset = (number - first) as usize * size;
-                    Record::parse(bytes[offset..offset + size].to_vec()).and_then(|rec| {
-                        ensure!(rec.header.is_in_use(), "MFT bitmap and record disagree");
-                        Ok(rec)
-                    })
+                    Record::parse(bytes[offset..offset + size].to_vec())
                 } else {
                     // Isolate read failures so a bad sector does not hide adjacent records.
-                    self.record(number)
+                    self.file_record(number)
                 };
                 visit(self, number, result);
             }

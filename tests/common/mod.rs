@@ -396,3 +396,42 @@ pub fn use_legacy_mft_extension_header(path: &Path) {
     protect(raw, 42);
     fs::write(path, disk).unwrap();
 }
+
+pub fn mark_reused_record_unused(path: &Path) {
+    let mut disk = fs::read(path).unwrap();
+    let raw = &mut disk[MFT + 10 * RECORD..MFT + 11 * RECORD];
+    put16(raw, 18, 0);
+    put16(raw, 22, 0);
+    fs::write(path, disk).unwrap();
+}
+
+pub fn sole_stale_link_to_reserved_record(path: &Path, stale: bool) {
+    let mut disk = fs::read(path).unwrap();
+    let block = &mut disk[INDEX..INDEX + CLUSTER];
+    block.fill(0);
+    block[..4].copy_from_slice(b"INDX");
+    node(
+        &mut block[24..],
+        40,
+        &[entry(10, if stale { 1 } else { 2 }, "._sample.mkv")],
+        None,
+    );
+    protect(block, 40);
+    // The MFT bitmap still owns record 10. Record 8 has no role in this directory.
+    disk[MFT + 56 + 72 + 24 + 1] = 0x04;
+    disk[MFT + 8 * RECORD..MFT + 9 * RECORD].fill(0);
+    disk[MFT + 10 * RECORD..MFT + 11 * RECORD].fill(0);
+    record(
+        &mut disk,
+        10,
+        2,
+        0,
+        &[
+            resident(0x30, "", &filename("._sample.mkv")),
+            nonresident(0x80, "", 10, 1),
+        ],
+    );
+    put16(&mut disk, MFT + 10 * RECORD + 18, 0);
+    disk[10 * CLUSTER..10 * CLUSTER + 9].copy_from_slice(b"keep data");
+    fs::write(path, disk).unwrap();
+}

@@ -191,6 +191,7 @@ impl Report {
 struct Inspection {
     report: Report,
     edits: Vec<LeafEdit>,
+    reserved: HashSet<u64>,
 }
 
 struct LeafEdit {
@@ -201,14 +202,26 @@ struct LeafEdit {
     decoded: Vec<u8>,
     physical_ranges: Vec<(u64, usize)>,
     allocation_attribute: Option<u16>,
+    collapse: Option<CollapseLeaf>,
+}
+
+struct CollapseLeaf {
+    terminal: usize,
+    bitmap_byte: usize,
+    bitmap_mask: u8,
 }
 
 pub fn check(path: &Path, number: u64, forward_only: bool) -> Result<Report> {
     let mut volume = Volume::open(open_source(path)?, forward_only)?;
-    Ok(inspect(&mut volume, number, forward_only)?.report)
+    Ok(inspect(&mut volume, number, forward_only, None)?.report)
 }
 
-fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspection> {
+fn inspect(
+    volume: &mut Volume,
+    number: u64,
+    forward_only: bool,
+    repair_reserved: Option<&HashSet<u64>>,
+) -> Result<Inspection> {
     let directory = volume.record(number)?;
     ensure!(
         directory.header.is_in_use()
@@ -248,6 +261,7 @@ fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspe
             findings: Vec::new(),
         },
         edits: Vec::new(),
+        reserved: repair_reserved.cloned().unwrap_or_default(),
     };
     if let Some(error) = volume.allocation_issue() {
         inspection.report.findings.push(Finding {
@@ -259,7 +273,18 @@ fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspe
     }
     let parent = directory.reference(number);
     let mut indexed = HashSet::new();
-    let root_stale = check_node(volume, &root, parent, &mut indexed, &mut inspection.report)?;
+    let root_stale = check_node(
+        volume,
+        &root,
+        parent,
+        &mut indexed,
+        &mut inspection.report,
+        repair_reserved
+            .is_some()
+            .then_some(&mut inspection.reserved),
+    )?;
+    let sole_root_child = root.entries.is_empty() && root.children.len() == 1;
+    let root_first = read_u32_le(root_data, 16)? as usize;
     let allocation = directory.named(INDEX_ALLOCATION, INDEX_NAME)?;
     let bitmap = directory.named(ATTR_BITMAP, INDEX_NAME)?;
     if root.children.is_empty() && !root_stale.is_empty() {
@@ -271,12 +296,17 @@ fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspe
             decoded: directory.bytes.clone(),
             physical_ranges: volume.record_ranges(number)?,
             allocation_attribute: None,
+            collapse: None,
         });
     }
     match (allocation, bitmap) {
-        (Some(allocation), Some(bitmap)) => {
+        (Some(allocation), Some(bitmap_attr)) => {
             let blocks = Stream::single(&directory, allocation, &volume.boot)?;
-            let bitmap = volume.attribute_bytes(&directory, bitmap, BITMAP_LIMIT)?;
+            let bitmap = volume.attribute_bytes(&directory, bitmap_attr, BITMAP_LIMIT)?;
+            let allocated = bitmap
+                .iter()
+                .map(|byte| byte.count_ones() as usize)
+                .sum::<usize>();
             let block_size = u64::from(index_size);
             ensure!(
                 blocks.len().is_multiple_of(block_size)
@@ -321,31 +351,55 @@ fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspe
                     .with_context(|| format!("invalid INDX fixup at VCN {vcn}"))?;
                 let node = Node::parse(&bytes[header..])
                     .with_context(|| format!("invalid INDX node at VCN {vcn}"))?;
-                let stale =
-                    check_node(volume, &node, parent, &mut indexed, &mut inspection.report)?;
-                // Keeping at least one entry avoids deleting or rebalancing a tree node.
-                if node.children.is_empty() && !stale.is_empty() && stale.len() < node.entries.len()
-                {
-                    inspection.edits.push(LeafEdit {
-                        node_offset: header,
-                        node_end: node.end,
-                        stale,
-                        original,
-                        decoded: bytes,
-                        physical_ranges: volume.stream_ranges(
-                            &blocks,
-                            offset,
-                            index_size as usize,
-                        )?,
-                        allocation_attribute: Some(allocation.header.attribute_id),
-                    });
+                let stale = check_node(
+                    volume,
+                    &node,
+                    parent,
+                    &mut indexed,
+                    &mut inspection.report,
+                    repair_reserved
+                        .is_some()
+                        .then_some(&mut inspection.reserved),
+                )?;
+                if node.children.is_empty() && !stale.is_empty() {
+                    if stale.len() < node.entries.len() {
+                        inspection.edits.push(LeafEdit {
+                            node_offset: header,
+                            node_end: node.end,
+                            stale,
+                            original,
+                            decoded: bytes,
+                            physical_ranges: volume.stream_ranges(
+                                &blocks,
+                                offset,
+                                index_size as usize,
+                            )?,
+                            allocation_attribute: Some(allocation.header.attribute_id),
+                            collapse: None,
+                        });
+                    } else if sole_root_child && root_first + 24 == root.end && allocated == 1 {
+                        if let Some(bitmap_data) = &bitmap_attr.resident {
+                            inspection.edits.push(LeafEdit {
+                                node_offset: root_offset,
+                                node_end: root.end,
+                                stale,
+                                original: volume.raw_record(number)?,
+                                decoded: directory.bytes.clone(),
+                                physical_ranges: volume.record_ranges(number)?,
+                                allocation_attribute: None,
+                                collapse: Some(CollapseLeaf {
+                                    terminal: root_first,
+                                    bitmap_byte: bitmap_attr.header.record_offset
+                                        + usize::from(bitmap_data.content_offset)
+                                        + (slot / 8) as usize,
+                                    bitmap_mask: 1 << (slot % 8),
+                                }),
+                            });
+                        }
+                    }
                 }
                 root.children.extend(node.children);
             }
-            let allocated = bitmap
-                .iter()
-                .map(|byte| byte.count_ones() as usize)
-                .sum::<usize>();
             ensure!(
                 allocated == seen.len(),
                 "index bitmap contains unreachable allocated blocks"
@@ -369,7 +423,14 @@ fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspe
     }
 
     if !forward_only {
-        verify_backlinks(volume, number, parent, &indexed, &mut inspection.report)?;
+        verify_backlinks(
+            volume,
+            number,
+            parent,
+            &indexed,
+            &inspection.reserved,
+            &mut inspection.report,
+        )?;
     }
     Ok(inspection)
 }
@@ -380,10 +441,18 @@ fn check_node(
     parent: u64,
     indexed: &mut HashSet<Link>,
     report: &mut Report,
+    mut reserved: Option<&mut HashSet<u64>>,
 ) -> Result<Vec<Range<usize>>> {
     let mut stale = Vec::new();
     for entry in &node.entries {
-        if verify_entry(volume, &entry.link, parent, indexed, report)? {
+        if verify_entry(
+            volume,
+            &entry.link,
+            parent,
+            indexed,
+            report,
+            reserved.as_deref_mut(),
+        )? {
             stale.push(entry.span.clone());
         }
     }
@@ -397,6 +466,7 @@ fn verify_entry(
     parent: u64,
     indexed: &mut HashSet<Link>,
     report: &mut Report,
+    reserved: Option<&mut HashSet<u64>>,
 ) -> Result<bool> {
     report.entries += 1;
     if !indexed.insert(link.clone()) {
@@ -445,7 +515,7 @@ fn verify_entry(
         }
     }
 
-    let record = match volume.record(number) {
+    let record = match volume.file_record(number) {
         Ok(record) => record,
         Err(error) => {
             report.findings.push(Finding::link(
@@ -456,6 +526,46 @@ fn verify_entry(
             return Ok(false);
         }
     };
+    if occupied == Some(true) && !record.header.is_in_use() {
+        // A different nonzero generation proves the index link is stale independently
+        // of the allocation conflict. This repair never frees the underlying record.
+        if let Some(reserved) = reserved {
+            if record.header.is_base_record()
+                && record.header.hard_link_count == 0
+                && record.header.sequence_number != 0
+                && record.reference(number) != link.reference
+            {
+                reserved.insert(number);
+                report.findings.push(Finding::link(
+                    "stale reference",
+                    link,
+                    format!("MFT record {number} remains reserved"),
+                ));
+                return Ok(true);
+            }
+        }
+
+        let names = record
+            .attrs
+            .iter()
+            .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME)
+            .count();
+        let nonresident = record
+            .attrs
+            .iter()
+            .filter(|attr| attr.header.non_resident)
+            .count();
+        report.findings.push(Finding::link(
+            "MFT allocation mismatch",
+            link,
+            format!(
+                "MFT record {number} is allocated in the bitmap and unused in its FILE header (sequence {}, index sequence {}, {} hard links, {names} filename attributes, {nonresident} nonresident attributes, base reference {})",
+                record.header.sequence_number, link.reference >> 48, record.header.hard_link_count,
+                record.header.base_record_reference
+            ),
+        ));
+        return Ok(false);
+    }
     if !record.header.is_in_use() {
         report.findings.push(Finding::link(
             "index target marked unused",
@@ -558,14 +668,20 @@ fn verify_backlinks(
     number: u64,
     parent: u64,
     indexed: &HashSet<Link>,
+    reserved: &HashSet<u64>,
     report: &mut Report,
 ) -> Result<()> {
     let mut live = HashSet::new();
     let mut unreadable = 0u64;
     let mut first_error = None;
     volume.visit_records(|volume, child, result| {
-        let result = result
-            .and_then(|record| read_backlinks(volume, child, number, parent, &record, &mut live));
+        let result = result.and_then(|record| {
+            if !record.header.is_in_use() {
+                ensure!(reserved.contains(&child), "MFT bitmap and record disagree");
+                return Ok(());
+            }
+            read_backlinks(volume, child, number, parent, &record, &mut live)
+        });
         if let Err(error) = result {
             unreadable += 1;
             first_error.get_or_insert_with(|| format!("MFT {child}: {error:#}"));
@@ -642,8 +758,8 @@ fn read_backlinks(
 pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<()> {
     let mut file = open_source(source)?;
     ensure!(
-        file.metadata()?.is_file(),
-        "index repair requires a regular partition image"
+        output.is_none() || file.metadata()?.is_file(),
+        "writing a repaired copy requires a regular partition image"
     );
     let mut volume = Volume::open(file.try_clone()?, false)?;
     let plan = repair_plan(&mut volume, number)?;
@@ -654,6 +770,9 @@ pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<
     );
     for name in &plan.names {
         println!("  {name}");
+    }
+    for (record, _) in &plan.reserved {
+        println!("  MFT record {record} remains reserved");
     }
     for &(offset, len) in &plan.ranges {
         println!("  Rewrite {len} bytes at image offset {offset:#x}");
@@ -685,7 +804,15 @@ pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<
     copy.sync_all()?;
     copy.seek(SeekFrom::Start(0))?;
     let mut volume = Volume::open(copy, false)?;
-    let report = inspect(&mut volume, number, false)?.report;
+    let mut reserved = HashSet::new();
+    for (record, original) in &plan.reserved {
+        ensure!(
+            volume.occupied(*record) == Some(true) && volume.raw_record(*record)? == *original,
+            "repair changed reserved MFT record {record}"
+        );
+        reserved.insert(*record);
+    }
+    let report = inspect(&mut volume, number, false, Some(&reserved))?.report;
     ensure!(
         report.findings.is_empty(),
         "repaired directory failed verification"
@@ -702,6 +829,7 @@ struct Plan {
     ranges: Vec<(u64, usize)>,
     replacement: Vec<u8>,
     names: Vec<String>,
+    reserved: Vec<(u64, Vec<u8>)>,
 }
 
 fn repair_plan(volume: &mut Volume, number: u64) -> Result<Plan> {
@@ -709,39 +837,66 @@ fn repair_plan(volume: &mut Volume, number: u64) -> Result<Plan> {
     let info_attr = info
         .named(0x70, "")?
         .context("missing VOLUME_INFORMATION")?;
+    let flags = read_u16_le(info.resident(info_attr)?, 10)?;
     ensure!(
-        read_u16_le(info.resident(info_attr)?, 10)? == 0,
-        "NTFS volume has flags requiring offline recovery"
+        flags == 0,
+        "NTFS volume flags {flags:#06x} require offline recovery"
     );
-    let mut inspection = inspect(volume, number, false)?;
+    let mut inspection = inspect(volume, number, false, Some(&HashSet::new()))?;
+    if let Some(finding) = inspection
+        .report
+        .findings
+        .iter()
+        .find(|finding| finding.kind != "stale reference")
+    {
+        bail!(
+            "repair requires a complete check with no other findings: {} {}",
+            finding.kind,
+            finding.detail
+        );
+    }
     ensure!(
         inspection.edits.len() == 1,
         "repair requires stale entries in one supported index leaf"
     );
     let mut edit = inspection.edits.pop().context("missing index edit")?;
     ensure!(
-        inspection.report.findings.len() == edit.stale.len()
-            && inspection
-                .report
-                .findings
-                .iter()
-                .all(|finding| finding.kind == "stale reference"),
-        "repair requires a complete check with no other findings"
+        inspection.report.findings.len() == edit.stale.len(),
+        "repair does not cover every stale reference in the selected directory"
     );
     verify_exclusive_runs(volume, number, &edit)?;
     let mut end = edit.node_end;
     let offset = edit.node_offset;
+    if let Some(collapse) = &edit.collapse {
+        edit.decoded[collapse.bitmap_byte] &= !collapse.bitmap_mask;
+    }
     let node = &mut edit.decoded[offset..offset + end];
-    for span in edit.stale.iter().rev() {
-        let size = span.len();
-        node.copy_within(span.end..end, span.start);
-        node[end - size..end].fill(0);
-        end -= size;
+    if let Some(collapse) = edit.collapse {
+        let terminal = collapse.terminal;
+        node[12] = 0; // The resident root is now a leaf.
+        node[terminal + 8..terminal + 10].copy_from_slice(&16u16.to_le_bytes());
+        node[terminal + 12..terminal + 14].copy_from_slice(&2u16.to_le_bytes());
+        node[terminal + 16..terminal + 24].fill(0);
+        end -= 8;
+    } else {
+        for span in edit.stale.iter().rev() {
+            let size = span.len();
+            node.copy_within(span.end..end, span.start);
+            node[end - size..end].fill(0);
+            end -= size;
+        }
     }
     node[4..8].copy_from_slice(&(end as u32).to_le_bytes());
     protect_record(&mut edit.decoded)?;
+    let mut reserved: Vec<_> = inspection.reserved.into_iter().collect();
+    reserved.sort_unstable();
+    let reserved = reserved
+        .into_iter()
+        .map(|record| Ok((record, volume.raw_record(record)?)))
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(Plan {
+        reserved,
         serial: volume.boot.volume_serial,
         original: edit.original,
         ranges: edit.physical_ranges,

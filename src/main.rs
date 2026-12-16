@@ -73,7 +73,7 @@ enum Commands {
 
     /// Preview removal of stale index leaf entries, or repair an image copy.
     RepairIndex {
-        /// NTFS partition image.
+        /// NTFS partition image or macOS partition device for a read-only preview.
         source: PathBuf,
         /// MFT directory record number (5 is the root directory).
         #[arg(long, default_value_t = 5)]

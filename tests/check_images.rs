@@ -400,3 +400,71 @@ fn reads_bitmap_in_an_extension_with_a_legacy_mft_header() {
     assert!(text(&result).contains("directory index clean"));
     assert_eq!(fs::read(&input).unwrap(), original);
 }
+
+#[test]
+fn diagnoses_mft_record_header_and_bitmap_mismatches() {
+    let scratch = Scratch::new();
+    let input = scratch.join("mft-conflict.img");
+    image(&input, true, true, false);
+    common::mark_reused_record_unused(&input);
+    let result = run(&["check", path(&input), "--forward-only", "--json"]);
+    assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["kind"] == "MFT allocation mismatch"
+                    && finding["name"] == "._sample.mkv"
+                    && finding["detail"].as_str().unwrap().contains("sequence 2")
+            }),
+        "{}",
+        text(&result)
+    );
+}
+
+#[test]
+fn detaches_the_only_stale_index_link_to_a_reserved_record() {
+    let scratch = Scratch::new();
+    let input = scratch.join("one-stale-link.img");
+    let fixed = scratch.join("fixed.img");
+    image(&input, true, true, true);
+    common::sole_stale_link_to_reserved_record(&input, true);
+    let original = fs::read(&input).unwrap();
+
+    let result = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(result.status.success(), "{}", text(&result));
+    assert!(text(&result).contains("MFT record 10 remains reserved"));
+    let result = run(&["check", path(&fixed), "--forward-only", "--json"]);
+    assert!(result.status.success(), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["entries"], 0);
+    assert_eq!(report["index_blocks"], 0);
+
+    let root = MFT + 5 * RECORD;
+    let patched = fs::read(&fixed).unwrap();
+    assert_eq!(&patched[..root], &original[..root]);
+    assert_ne!(
+        &patched[root..root + RECORD],
+        &original[root..root + RECORD]
+    );
+    assert_eq!(&patched[root + RECORD..], &original[root + RECORD..]);
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn keeps_a_link_to_a_reserved_record_with_the_same_sequence() {
+    let scratch = Scratch::new();
+    let input = scratch.join("same-sequence.img");
+    let fixed = scratch.join("fixed.img");
+    image(&input, true, true, true);
+    common::sole_stale_link_to_reserved_record(&input, false);
+    let original = fs::read(&input).unwrap();
+
+    let result = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(!result.status.success(), "{}", text(&result));
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+}

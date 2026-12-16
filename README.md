@@ -92,11 +92,14 @@ status 0 means the selected checks passed, 2 means inconsistencies were
 reported, and 1 means the volume could not be checked (for example, an unreadable
 record or invalid index block).
 
-`repair-index` previews removal of confirmed stale references in a single
-index leaf. It supports a resident leaf or an allocated leaf that retains at
-least one entry after the edit. With `--output`, it copies the partition image
-and publishes the output only after rechecking the repaired directory. The output
-must be a new file with enough free space for a full copy.
+`repair-index` previews removal of confirmed stale references in a single index
+leaf on a partition image or macOS partition device. It can collapse an empty
+sole child into the resident root when the directory's index bitmap is resident.
+If the FILE header says unused and its sequence differs from the index reference,
+the repair can remove that link while preserving the allocated MFT slot and its
+data. With `--output`, it copies a regular source image and publishes the new
+image only after rechecking the repaired directory. The output must have enough
+free space for a full copy.
 
 ```sh
 rust-ntfs-recover repair-index partition.img --record 5
