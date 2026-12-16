@@ -572,38 +572,61 @@ impl Volume {
             self.allocation_issue().is_none(),
             "MFT scan requires a valid allocation bitmap"
         );
+        self.visit_mft_slots(true, |volume, number, result| {
+            visit(
+                volume,
+                number,
+                result.and_then(|slot| slot.context("empty allocated FILE slot")),
+            );
+        })
+    }
+
+    /// Read every initialized slot, including those the MFT bitmap marks free.
+    pub fn visit_slots(
+        &mut self,
+        visit: impl FnMut(&mut Self, u64, Result<Option<Record>>),
+    ) -> Result<()> {
+        self.visit_mft_slots(false, visit)
+    }
+
+    fn visit_mft_slots(
+        &mut self,
+        allocated_only: bool,
+        mut visit: impl FnMut(&mut Self, u64, Result<Option<Record>>),
+    ) -> Result<()> {
         let size = self.boot.mft_record_size as usize;
         let batch = (1024 * 1024 / size) as u64;
         let mut buffer = vec![0; batch as usize * size];
         for first in (0..self.record_count()).step_by(batch as usize) {
             let end = (first + batch).min(self.record_count());
-            if !(first..end).any(|number| self.occupied(number) == Some(true)) {
+            if allocated_only && !(first..end).any(|number| self.occupied(number) == Some(true)) {
                 continue;
             }
             let bytes = &mut buffer[..(end - first) as usize * size];
             let mut position = 0;
             let ranges = self.stream_ranges(&self.mft, first * size as u64, bytes.len())?;
-            let mut complete = true;
-            for (offset, count) in ranges {
-                if self
-                    .read_at(offset, &mut bytes[position..position + count])
-                    .is_err()
-                {
-                    complete = false;
-                    break;
-                }
+            let complete = ranges.into_iter().all(|(offset, count)| {
+                let result = self.read_at(offset, &mut bytes[position..position + count]);
                 position += count;
-            }
+                result.is_ok()
+            });
             for number in first..end {
-                if self.occupied(number) != Some(true) {
+                if allocated_only && self.occupied(number) != Some(true) {
                     continue;
                 }
+                let parse = |bytes: &[u8]| {
+                    if bytes.iter().all(|&byte| byte == 0) {
+                        Ok(None)
+                    } else {
+                        Record::parse(bytes.to_vec()).map(Some)
+                    }
+                };
                 let result = if complete {
                     let offset = (number - first) as usize * size;
-                    Record::parse(bytes[offset..offset + size].to_vec())
+                    parse(&bytes[offset..offset + size])
                 } else {
                     // Isolate read failures so a bad sector does not hide adjacent records.
-                    self.file_record(number)
+                    self.raw_record(number).and_then(|bytes| parse(&bytes))
                 };
                 visit(self, number, result);
             }

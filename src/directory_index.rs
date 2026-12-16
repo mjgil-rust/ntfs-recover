@@ -54,9 +54,23 @@ impl Name {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Link {
+pub(crate) struct Link {
     reference: u64,
     name: Name,
+}
+
+impl Link {
+    pub(crate) fn parent(&self) -> u64 {
+        self.name.parent
+    }
+
+    pub(crate) fn target(&self) -> u64 {
+        self.reference
+    }
+
+    pub(crate) fn display_name(&self) -> String {
+        self.name.display()
+    }
 }
 
 struct Entry {
@@ -213,7 +227,7 @@ struct CollapseLeaf {
 
 pub fn check(path: &Path, number: u64, forward_only: bool) -> Result<Report> {
     let mut volume = Volume::open(open_source(path)?, forward_only)?;
-    Ok(inspect(&mut volume, number, forward_only, None)?.report)
+    Ok(inspect(&mut volume, number, forward_only, None, None)?.report)
 }
 
 fn inspect(
@@ -221,8 +235,13 @@ fn inspect(
     number: u64,
     forward_only: bool,
     repair_reserved: Option<&HashSet<u64>>,
+    expected: Option<&HashSet<Link>>,
 ) -> Result<Inspection> {
-    let directory = volume.record(number)?;
+    let directory = if expected.is_some() {
+        volume.file_record(number)?
+    } else {
+        volume.record(number)?
+    };
     ensure!(
         directory.header.is_in_use()
             && directory.header.is_directory()
@@ -257,13 +276,13 @@ fn inspect(
             volume_serial: volume.boot.volume_serial,
             entries: 0,
             index_blocks: 0,
-            checked_backlinks: !forward_only,
+            checked_backlinks: !forward_only || expected.is_some(),
             findings: Vec::new(),
         },
         edits: Vec::new(),
         reserved: repair_reserved.cloned().unwrap_or_default(),
     };
-    if let Some(error) = volume.allocation_issue() {
+    if let Some(error) = volume.allocation_issue().filter(|_| expected.is_none()) {
         inspection.report.findings.push(Finding {
             kind: "MFT allocation bitmap unavailable",
             name: None,
@@ -279,6 +298,7 @@ fn inspect(
         parent,
         &mut indexed,
         &mut inspection.report,
+        expected,
         repair_reserved
             .is_some()
             .then_some(&mut inspection.reserved),
@@ -287,7 +307,7 @@ fn inspect(
     let root_first = read_u32_le(root_data, 16)? as usize;
     let allocation = directory.named(INDEX_ALLOCATION, INDEX_NAME)?;
     let bitmap = directory.named(ATTR_BITMAP, INDEX_NAME)?;
-    if root.children.is_empty() && !root_stale.is_empty() {
+    if repair_reserved.is_some() && root.children.is_empty() && !root_stale.is_empty() {
         inspection.edits.push(LeafEdit {
             node_offset: root_offset,
             node_end: root.end,
@@ -344,7 +364,7 @@ fn inspect(
                     read_u64_le(&bytes, 16)? == vcn,
                     "incorrect INDX block VCN {vcn}"
                 );
-                let original = bytes.clone();
+                let original = repair_reserved.map(|_| bytes.clone());
                 let header = 24;
                 let first = read_u32_le(&bytes, header)? as usize;
                 strict_fixups(&mut bytes, 40, header + first)
@@ -357,11 +377,14 @@ fn inspect(
                     parent,
                     &mut indexed,
                     &mut inspection.report,
+                    expected,
                     repair_reserved
                         .is_some()
                         .then_some(&mut inspection.reserved),
                 )?;
-                if node.children.is_empty() && !stale.is_empty() {
+                if let Some(original) =
+                    original.filter(|_| node.children.is_empty() && !stale.is_empty())
+                {
                     if stale.len() < node.entries.len() {
                         inspection.edits.push(LeafEdit {
                             node_offset: header,
@@ -422,10 +445,11 @@ fn inspect(
         });
     }
 
-    if !forward_only {
+    if let Some(expected) = expected {
+        compare_backlinks(expected, &indexed, &mut inspection.report);
+    } else if !forward_only {
         verify_backlinks(
             volume,
-            number,
             parent,
             &indexed,
             &inspection.reserved,
@@ -441,6 +465,7 @@ fn check_node(
     parent: u64,
     indexed: &mut HashSet<Link>,
     report: &mut Report,
+    expected: Option<&HashSet<Link>>,
     mut reserved: Option<&mut HashSet<u64>>,
 ) -> Result<Vec<Range<usize>>> {
     let mut stale = Vec::new();
@@ -451,6 +476,7 @@ fn check_node(
             parent,
             indexed,
             report,
+            expected,
             reserved.as_deref_mut(),
         )? {
             stale.push(entry.span.clone());
@@ -466,6 +492,7 @@ fn verify_entry(
     parent: u64,
     indexed: &mut HashSet<Link>,
     report: &mut Report,
+    expected: Option<&HashSet<Link>>,
     reserved: Option<&mut HashSet<u64>>,
 ) -> Result<bool> {
     report.entries += 1;
@@ -481,6 +508,9 @@ fn verify_entry(
             link,
             "wrong parent or zero sequence",
         ));
+        return Ok(false);
+    }
+    if expected.is_some_and(|links| links.contains(link)) {
         return Ok(false);
     }
     let number = link.reference & RECORD_MASK;
@@ -665,7 +695,6 @@ fn name_extensions(
 
 fn verify_backlinks(
     volume: &mut Volume,
-    number: u64,
     parent: u64,
     indexed: &HashSet<Link>,
     reserved: &HashSet<u64>,
@@ -680,7 +709,7 @@ fn verify_backlinks(
                 ensure!(reserved.contains(&child), "MFT bitmap and record disagree");
                 return Ok(());
             }
-            read_backlinks(volume, child, number, parent, &record, &mut live)
+            read_backlinks(volume, child, parent, &record, &mut live)
         });
         if let Err(error) = result {
             unreadable += 1;
@@ -695,6 +724,11 @@ fn verify_backlinks(
             detail: format!("{unreadable} unreadable or invalid MFT records. First: {first_error}"),
         });
     }
+    compare_backlinks(&live, indexed, report);
+    Ok(())
+}
+
+fn compare_backlinks(live: &HashSet<Link>, indexed: &HashSet<Link>, report: &mut Report) {
     // The report preserves a stable ordering for command-line and JSON callers.
     let mut missing: Vec<_> = live.difference(indexed).collect();
     missing.sort_unstable_by(|a, b| {
@@ -709,16 +743,34 @@ fn verify_backlinks(
             .findings
             .push(Finding::link("missing index entry", link, ""));
     }
-    Ok(())
 }
 
 fn read_backlinks(
     volume: &mut Volume,
     child: u64,
-    number: u64,
     parent: u64,
     record: &Record,
     live: &mut HashSet<Link>,
+) -> Result<()> {
+    collect_file_names(volume, child, record, Some(parent), |link| {
+        live.insert(link);
+    })
+}
+
+pub(crate) fn check_with_backlinks(
+    volume: &mut Volume,
+    number: u64,
+    links: &HashSet<Link>,
+) -> Result<Report> {
+    Ok(inspect(volume, number, true, None, Some(links))?.report)
+}
+
+pub(crate) fn collect_file_names(
+    volume: &mut Volume,
+    child: u64,
+    record: &Record,
+    parent: Option<u64>,
+    mut visit: impl FnMut(Link),
 ) -> Result<()> {
     for attr in record
         .attrs
@@ -726,7 +778,9 @@ fn read_backlinks(
         .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME)
     {
         let name = Name::parse(record.resident(attr)?)?;
-        if name.parent != parent || (child == number && name.utf16 == [u16::from(b'.')]) {
+        if parent.is_some_and(|parent| name.parent != parent)
+            || (child == name.parent & RECORD_MASK && name.utf16 == [u16::from(b'.')])
+        {
             continue;
         }
         let reference = if record.header.is_base_record() {
@@ -750,7 +804,7 @@ fn read_backlinks(
             );
             base_reference
         };
-        live.insert(Link { reference, name });
+        visit(Link { reference, name });
     }
     Ok(())
 }
@@ -812,7 +866,7 @@ pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<
         );
         reserved.insert(*record);
     }
-    let report = inspect(&mut volume, number, false, Some(&reserved))?.report;
+    let report = inspect(&mut volume, number, false, Some(&reserved), None)?.report;
     ensure!(
         report.findings.is_empty(),
         "repaired directory failed verification"
@@ -842,7 +896,7 @@ fn repair_plan(volume: &mut Volume, number: u64) -> Result<Plan> {
         flags == 0,
         "NTFS volume flags {flags:#06x} require offline recovery"
     );
-    let mut inspection = inspect(volume, number, false, Some(&HashSet::new()))?;
+    let mut inspection = inspect(volume, number, false, Some(&HashSet::new()), None)?;
     if let Some(finding) = inspection
         .report
         .findings

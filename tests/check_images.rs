@@ -272,6 +272,17 @@ fn checks_independently_formatted_ntfs_images() {
         assert_eq!(report["index_blocks"], 1);
         assert_eq!(fs::read(&input).unwrap(), original);
 
+        let result = run(&["fsck", "--check", path(&input), "--json"]);
+        assert!(
+            result.status.success(),
+            "{sector}-byte sectors: {}",
+            text(&result)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["allocation_comparison_complete"], true);
+        assert_eq!(report["directories_checked"], 2);
+        assert_eq!(fs::read(&input).unwrap(), original);
+
         let damaged = scratch.join(&format!("damaged-{sector}.img"));
         let repaired = scratch.join(&format!("repaired-{sector}.img"));
         fs::write(&damaged, original).unwrap();

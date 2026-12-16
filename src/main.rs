@@ -2,6 +2,8 @@ mod check_volume;
 mod directory_index;
 #[allow(dead_code)]
 mod extractor;
+mod fsck;
+mod fsck_log;
 #[allow(dead_code)]
 mod parser;
 #[allow(dead_code)]
@@ -56,6 +58,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Check consistency across an unmounted NTFS partition or image (read-only).
+    Fsck {
+        /// NTFS partition image or macOS partition device.
+        source: PathBuf,
+        /// Run read-only checks (the default).
+        #[arg(long)]
+        check: bool,
+        /// Print findings and counts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Check an NTFS directory index without writing to the volume.
     Check {
         /// NTFS partition image or macOS partition device.
@@ -193,6 +207,18 @@ fn main() -> Result<()> {
         .init();
 
     match cli.command {
+        Commands::Fsck {
+            source,
+            check: _,
+            json,
+        } => {
+            let report = fsck::check(&source)?;
+            report.print(json)?;
+            if report.has_findings() {
+                std::process::exit(2);
+            }
+        }
+
         Commands::Check { source, record, forward_only, json } => {
             let report = directory_index::check(&source, record, forward_only)?;
             report.print(json)?;

@@ -70,6 +70,31 @@ sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --no-dirs
 sudo rust-ntfs-recover extract /dev/nvme1n1p1 -o /mnt/recovered --include-deleted
 ```
 
+### Check the entire NTFS volume
+
+Run the read-only consistency checker on a partition image or an unmounted
+NTFS partition on macOS.
+
+```sh
+rust-ntfs-recover fsck --check partition.img
+sudo rust-ntfs-recover fsck --check /dev/rdiskNsM --json
+```
+
+The checker scans the initialized MFT and compares it with both allocation
+bitmaps. It reports overlapping cluster claims, checks the MFT mirror, compares
+directory `$I30` indexes with live `$FILE_NAME` links, and inspects the
+`$LogFile` restart pages independently of the volume dirty flag. A volume marked
+dirty, a journal of uncertain state, or incomplete ownership data prevents a
+verdict on allocated clusters with no known owner. Use
+`allocation_comparison_complete` in the JSON report to see whether that check
+ran. Findings include totals and up to 32 examples per kind.
+
+Exit status 0 means the checks passed, 2 means the check reported findings or
+unverifiable metadata, and 1 means it could not open or scan the volume. This
+command opens the source read-only. It does not replay the NTFS journal or
+repair metadata. Directory indexes that need attribute-list support are
+reported as incomplete.
+
 ### Check and repair a directory index
 
 `check` reads the selected directory's NTFS `$I30` index and compares it with

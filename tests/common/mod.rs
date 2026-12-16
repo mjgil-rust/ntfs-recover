@@ -435,3 +435,76 @@ pub fn sole_stale_link_to_reserved_record(path: &Path, stale: bool) {
     disk[10 * CLUSTER..10 * CLUSTER + 9].copy_from_slice(b"keep data");
     fs::write(path, disk).unwrap();
 }
+
+#[allow(dead_code)]
+pub fn volume_check_image(path: &Path, dirty: bool, pending_log: bool, conflicts: bool) -> Vec<u8> {
+    let mut disk = image(path, true, false, false);
+    disk[MFT + 56 + 72 + 24] = 0x6f;
+    put64(&mut disk, 56, 5);
+    if conflicts {
+        // Slot 8 is live but the MFT bitmap says it is free. Slot 10 is the reverse.
+        disk[MFT + 56 + 72 + 25] = 0x04;
+        put16(&mut disk, MFT + 10 * RECORD + 22, 0);
+        record(
+            &mut disk,
+            8,
+            4,
+            IN_USE,
+            &[
+                resident(0x30, "", &filename("Keep.txt")),
+                nonresident(0x80, "", 10, 1),
+            ],
+        );
+        disk[MFT + 10 * RECORD..MFT + 11 * RECORD].fill(0);
+        record(
+            &mut disk,
+            10,
+            2,
+            0,
+            &[
+                resident(0x30, "", &filename("Other.txt")),
+                nonresident(0x80, "", 10, 1),
+            ],
+        );
+    }
+    // Mirror records 0 through 3; LogFile currently has two 4 KiB pages.
+    record(&mut disk, 1, 1, IN_USE, &[nonresident(0x80, "", 5, 1)]);
+    record(&mut disk, 2, 2, IN_USE, &[nonresident(0x80, "", 7, 2)]);
+    let mut flags = [0; 12];
+    flags[8] = 3;
+    flags[9] = 1;
+    flags[10] = u8::from(dirty);
+    record(&mut disk, 3, 3, IN_USE, &[resident(0x70, "", &flags)]);
+    // Cluster 0 is reserved for boot, clusters 1-4 for MFT, 5 mirror, 6 INDX, 7-8 log.
+    let bits = if conflicts {
+        [0xff, 0x83]
+    } else {
+        [0xff, 0x81]
+    };
+    record(&mut disk, 6, 6, IN_USE, &[resident(0x80, "", &bits)]);
+    disk.copy_within(MFT..MFT + CLUSTER, 5 * CLUSTER);
+    disk[7 * CLUSTER..9 * CLUSTER].fill(0xff);
+    if pending_log {
+        for slot in 7..9 {
+            let page = &mut disk[slot * CLUSTER..(slot + 1) * CLUSTER];
+            page.fill(0);
+            page[..4].copy_from_slice(b"RSTR");
+            put32(page, 16, CLUSTER as u32);
+            put32(page, 20, CLUSTER as u32);
+            put16(page, 24, 56);
+            put16(page, 26, 1);
+            put16(page, 28, 1);
+            put64(page, 56, slot as u64);
+            put16(page, 64, 1);
+            put16(page, 66, 0xffff);
+            put16(page, 68, 0);
+            put16(page, 70, 0);
+            put16(page, 76, 208);
+            put16(page, 78, 48);
+            put64(page, 80, 2 * CLUSTER as u64);
+            protect(page, 32);
+        }
+    }
+    fs::write(path, &disk).unwrap();
+    disk
+}
