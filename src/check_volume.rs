@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 
-use crate::parser::attribute_list::parse_attribute_list;
+use crate::parser::attribute_list::{parse_attribute_list_strict, AttrListEntry};
 use crate::parser::attributes::{
     parse_attribute, Attribute, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_END,
 };
@@ -28,7 +28,7 @@ pub struct Volume {
     bytes: u64,
     pub boot: BootSector,
     mft: Stream,
-    allocated: Vec<u8>,
+    allocation: Result<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -287,7 +287,7 @@ impl Stream {
 }
 
 impl Volume {
-    pub fn open(mut file: File) -> Result<Self> {
+    pub fn open(mut file: File, forward_only: bool) -> Result<Self> {
         let (bytes, device_block) = geometry(&file)?;
         let mut boot_bytes = vec![0; device_block.max(512) as usize];
         file.seek(SeekFrom::Start(0))?;
@@ -323,7 +323,7 @@ impl Volume {
             bytes,
             boot,
             mft: Stream::default(),
-            allocated: Vec::new(),
+            allocation: Ok(Vec::new()),
         };
         let mut bytes = vec![0; record_size];
         volume.read_at(start, &mut bytes)?;
@@ -337,44 +337,24 @@ impl Volume {
             .context("MFT DATA stream missing")?;
         let mut mft = Stream::default();
         mft.append(&base, data, &volume.boot)?;
+        let entries = volume.read_mft_attribute_list(&base);
         if mft.initialized > mft.mapped {
-            let attr = base
-                .named(ATTR_ATTRIBUTE_LIST, "")?
-                .context("MFT extension list missing")?;
-            let bytes = volume.attribute_bytes(&base, attr, ATTRIBUTE_LIST_LIMIT)?;
-            let mut entries = parse_attribute_list(&bytes)?;
-            entries.retain(|entry| {
-                entry.attr_type == ATTR_DATA && entry.name_length == 0 && entry.start_vcn != 0
-            });
-            entries.sort_unstable_by_key(|entry| entry.start_vcn);
-            for entry in entries {
-                let mut bytes = vec![0; record_size];
-                let offset = entry
-                    .mft_record_number
-                    .checked_mul(record_size as u64)
-                    .context("MFT extension offset overflow")?;
-                volume.read_stream(&mft, offset, &mut bytes)?;
-                let ext = Record::parse(bytes).context("invalid MFT extension")?;
-                ensure!(
-                    ext.header.is_in_use()
-                        && ext.header.base_record_reference == base.reference(0)
-                        && ext.reference(entry.mft_record_number) == entry.mft_reference,
-                    "incorrect MFT extension reference"
-                );
-                let attribute = ext
-                    .attrs
-                    .iter()
-                    .find(|attr| {
-                        attr.header.attr_type == ATTR_DATA
-                            && attr.header.name_length == 0
-                            && attr.header.attribute_id == entry.attribute_id
-                            && attr
-                                .non_resident
-                                .as_ref()
-                                .is_some_and(|nr| nr.start_vcn == entry.start_vcn)
-                    })
-                    .context("MFT extension data attribute missing")?;
-                mft.append(&ext, attribute, &volume.boot)?;
+            let mut data_extents: Vec<_> = entries
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?
+                .iter()
+                .filter(|entry| {
+                    entry.attr_type == ATTR_DATA && entry.name_length == 0 && entry.start_vcn != 0
+                })
+                .collect();
+            data_extents.sort_unstable_by_key(|entry| entry.start_vcn);
+            for entry in data_extents {
+                let extension = volume.read_mft_extension(&mft, &base, entry)?;
+                mft.append(
+                    &extension,
+                    listed_attribute(&extension, entry)?,
+                    &volume.boot,
+                )?;
             }
         }
         mft.complete()?;
@@ -386,20 +366,131 @@ impl Volume {
             mft.ranges(cluster, 0, record_size)? == [(start, record_size)],
             "MFT mapping does not match the boot sector"
         );
+        let allocation = entries.and_then(|entries| volume.read_mft_bitmap(&mft, &base, &entries));
+        volume.allocation = if forward_only {
+            allocation
+        } else {
+            Ok(allocation?)
+        };
         volume.mft = mft;
-        let bitmap = base
-            .named(ATTR_BITMAP, "")?
-            .context("MFT allocation bitmap missing")?;
-        volume.allocated = volume.attribute_bytes(&base, bitmap, MFT_BITMAP_LIMIT)?;
-        ensure!(
-            volume.allocated.len() as u64 * 8 >= volume.record_count() && volume.occupied(0),
-            "invalid MFT bitmap"
-        );
         Ok(volume)
     }
 
-    pub fn occupied(&self, number: u64) -> bool {
-        bit(&self.allocated, number)
+    fn read_mft_attribute_list(&mut self, base: &Record) -> Result<Vec<AttrListEntry>> {
+        let Some(attr) = base.named(ATTR_ATTRIBUTE_LIST, "")? else {
+            return Ok(Vec::new());
+        };
+        let bytes = self
+            .attribute_bytes(base, attr, ATTRIBUTE_LIST_LIMIT)
+            .context("read MFT attribute list")?;
+        parse_attribute_list_strict(&bytes).context("parse MFT attribute list")
+    }
+
+    fn read_mft_extension(
+        &mut self,
+        mft: &Stream,
+        base: &Record,
+        entry: &AttrListEntry,
+    ) -> Result<Record> {
+        let number = entry.mft_record_number;
+        let size = u64::from(self.boot.mft_record_size);
+        let offset = number
+            .checked_mul(size)
+            .context("MFT extension offset overflow")?;
+        let mut bytes = vec![0; size as usize];
+        self.read_stream(mft, offset, &mut bytes)
+            .with_context(|| format!("read MFT extension record {number}"))?;
+        let extension =
+            Record::parse(bytes).with_context(|| format!("parse MFT extension record {number}"))?;
+        ensure!(
+            number != 0
+                && extension.header.is_in_use()
+                && extension.header.base_record_reference == base.reference(0)
+                && extension.reference(number) == entry.mft_reference,
+            "incorrect MFT extension reference for record {number}"
+        );
+        Ok(extension)
+    }
+
+    fn read_mft_bitmap(
+        &mut self,
+        mft: &Stream,
+        base: &Record,
+        entries: &[AttrListEntry],
+    ) -> Result<Vec<u8>> {
+        let base_attr = base.named(ATTR_BITMAP, "")?;
+        let mut extents: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.attr_type == ATTR_BITMAP && entry.name_length == 0)
+            .collect();
+        extents.sort_unstable_by_key(|entry| entry.start_vcn);
+        ensure!(
+            !extents
+                .windows(2)
+                .any(|pair| pair[0].start_vcn == pair[1].start_vcn),
+            "duplicate MFT allocation bitmap extent"
+        );
+        if let Some(entry) = extents.first().filter(|entry| entry.mft_record_number == 0) {
+            ensure!(
+                entry.start_vcn == 0
+                    && entry.mft_reference == base.reference(0)
+                    && base_attr.is_some_and(|attr| attr.header.attribute_id == entry.attribute_id),
+                "incorrect base MFT allocation bitmap reference"
+            );
+            extents.remove(0);
+        }
+        let allocation = match (base_attr, extents.as_slice()) {
+            (Some(attr), []) => self.attribute_bytes(base, attr, MFT_BITMAP_LIMIT)?,
+            (None, []) => anyhow::bail!("MFT allocation bitmap missing"),
+            (base_attr, extents) => self.read_extended_mft_bitmap(mft, base, base_attr, extents)?,
+        };
+        ensure!(
+            allocation.len() as u64 * 8 >= mft.len() / u64::from(self.boot.mft_record_size)
+                && bit(&allocation, 0)
+                && extents
+                    .iter()
+                    .all(|entry| bit(&allocation, entry.mft_record_number)),
+            "invalid MFT allocation bitmap"
+        );
+        Ok(allocation)
+    }
+
+    fn read_extended_mft_bitmap(
+        &mut self,
+        mft: &Stream,
+        base: &Record,
+        base_attr: Option<&Attribute>,
+        extents: &[&AttrListEntry],
+    ) -> Result<Vec<u8>> {
+        let mut bitmap = Stream::default();
+        if let Some(attr) = base_attr {
+            bitmap.append(base, attr, &self.boot)?;
+        }
+        for entry in extents {
+            let extension = self.read_mft_extension(mft, base, entry)?;
+            let attr = listed_attribute(&extension, entry)?;
+            if !attr.header.non_resident {
+                ensure!(
+                    base_attr.is_none() && extents.len() == 1,
+                    "resident MFT allocation bitmap with additional extents"
+                );
+                return self.attribute_bytes(&extension, attr, MFT_BITMAP_LIMIT);
+            }
+            bitmap.append(&extension, attr, &self.boot)?;
+        }
+        bitmap.complete()?;
+        self.stream_bytes(&bitmap, MFT_BITMAP_LIMIT)
+    }
+
+    pub fn allocation_issue(&self) -> Option<&anyhow::Error> {
+        self.allocation.as_ref().err()
+    }
+
+    pub fn occupied(&self, number: u64) -> Option<bool> {
+        self.allocation
+            .as_ref()
+            .ok()
+            .map(|allocated| bit(allocated, number))
     }
 
     pub fn record_count(&self) -> u64 {
@@ -434,10 +525,12 @@ impl Volume {
             .raw_record(number)
             .with_context(|| format!("read MFT record {number}"))?;
         let record = Record::parse(bytes).with_context(|| format!("parse MFT record {number}"))?;
-        ensure!(
-            record.header.is_in_use() == self.occupied(number),
-            "MFT bitmap and record {number} disagree"
-        );
+        if let Some(occupied) = self.occupied(number) {
+            ensure!(
+                record.header.is_in_use() == occupied,
+                "MFT bitmap and record {number} disagree"
+            );
+        }
         Ok(record)
     }
 
@@ -451,7 +544,10 @@ impl Volume {
     }
 
     pub fn verify_free(&mut self, number: u64) -> Result<()> {
-        ensure!(!self.occupied(number), "MFT record is allocated");
+        ensure!(
+            self.occupied(number) == Some(false),
+            "MFT record is not confirmed free"
+        );
         let bytes = self.raw_record(number)?;
         if !bytes.iter().all(|byte| *byte == 0) {
             let record = Record::parse(bytes)?;
@@ -464,12 +560,16 @@ impl Volume {
         &mut self,
         mut visit: impl FnMut(&mut Self, u64, Result<Record>),
     ) -> Result<()> {
+        ensure!(
+            self.allocation_issue().is_none(),
+            "MFT scan requires a valid allocation bitmap"
+        );
         let size = self.boot.mft_record_size as usize;
         let batch = (1024 * 1024 / size) as u64;
         let mut buffer = vec![0; batch as usize * size];
         for first in (0..self.record_count()).step_by(batch as usize) {
             let end = (first + batch).min(self.record_count());
-            if !(first..end).any(|number| self.occupied(number)) {
+            if !(first..end).any(|number| self.occupied(number) == Some(true)) {
                 continue;
             }
             let bytes = &mut buffer[..(end - first) as usize * size];
@@ -487,7 +587,7 @@ impl Volume {
                 position += count;
             }
             for number in first..end {
-                if !self.occupied(number) {
+                if self.occupied(number) != Some(true) {
                     continue;
                 }
                 let result = if complete {
@@ -527,12 +627,16 @@ impl Volume {
             return Ok(record.resident(attr)?.to_vec());
         }
         let stream = Stream::single(record, attr, &self.boot)?;
+        self.stream_bytes(&stream, limit)
+    }
+
+    fn stream_bytes(&mut self, stream: &Stream, limit: u64) -> Result<Vec<u8>> {
         ensure!(
             stream.len() <= limit,
             "metadata stream exceeds the {limit}-byte inspection limit"
         );
         let mut bytes = vec![0; stream.len() as usize];
-        self.read_stream(&stream, 0, &mut bytes)?;
+        self.read_stream(stream, 0, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -556,6 +660,28 @@ impl Volume {
         }
         Ok(())
     }
+}
+
+fn listed_attribute<'a>(record: &'a Record, entry: &AttrListEntry) -> Result<&'a Attribute> {
+    record
+        .attrs
+        .iter()
+        .find(|attr| {
+            attr.header.attr_type == entry.attr_type
+                && attr.header.name_length == 0
+                && attr.header.attribute_id == entry.attribute_id
+                && attr
+                    .non_resident
+                    .as_ref()
+                    .map_or(0, |extent| extent.start_vcn)
+                    == entry.start_vcn
+        })
+        .with_context(|| {
+            format!(
+                "listed attribute {:#x} missing from MFT record {}",
+                entry.attr_type, entry.mft_record_number
+            )
+        })
 }
 
 pub fn bit(bitmap: &[u8], number: u64) -> bool {

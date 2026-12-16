@@ -309,3 +309,73 @@ pub fn inject_stale_alias(path: &Path) {
     protect(bytes, usa);
     fs::write(path, disk).unwrap();
 }
+
+fn attribute_list_entry(kind: u32, vcn: u64, target: u64, attribute_id: u16) -> [u8; 32] {
+    let mut entry = [0; 32];
+    put32(&mut entry, 0, kind);
+    put16(&mut entry, 4, 32);
+    put64(&mut entry, 8, vcn);
+    put64(&mut entry, 16, target);
+    put16(&mut entry, 24, attribute_id);
+    entry
+}
+
+pub fn move_mft_bitmap(path: &Path, split: bool, stale_extension: bool) {
+    let mut disk = fs::read(path).unwrap();
+    let bitmap = [0x2b, 0x05]; // Includes allocated extension record 1.
+    let mut first_extent = nonresident(0xb0, "", 7, 1);
+    for field in [40, 48, 56] {
+        put64(&mut first_extent, field, (2 * CLUSTER) as u64);
+    }
+    let mut second_extent = nonresident(0xb0, "", 9, 1);
+    put64(&mut second_extent, 16, 1);
+    put64(&mut second_extent, 24, 1);
+    for field in [40, 48, 56] {
+        put64(&mut second_extent, field, 0); // Only the first extent has sizes.
+    }
+    let extension_ref = reference(1, if stale_extension { 8 } else { 7 });
+    let mut entries = Vec::new();
+    entries.extend(attribute_list_entry(0x80, 0, reference(0, 1), 1));
+    if split {
+        entries.extend(attribute_list_entry(0xb0, 0, reference(0, 1), 2));
+    }
+    entries.extend(attribute_list_entry(
+        0xb0,
+        u64::from(split),
+        extension_ref,
+        0,
+    ));
+    let list = if split {
+        let mut list = nonresident(0x20, "", 11, 1);
+        for field in [48, 56] {
+            put64(&mut list, field, entries.len() as u64);
+        }
+        disk[11 * CLUSTER..11 * CLUSTER + entries.len()].copy_from_slice(&entries);
+        list
+    } else {
+        resident(0x20, "", &entries)
+    };
+    let mut attrs = vec![list, nonresident(0x80, "", 1, 4)];
+    if split {
+        attrs.push(first_extent);
+        disk[7 * CLUSTER..7 * CLUSTER + 2].copy_from_slice(&bitmap);
+    }
+    disk[MFT..MFT + 2 * RECORD].fill(0);
+    record(&mut disk, 0, 1, IN_USE, &attrs);
+    let extension = if split {
+        second_extent
+    } else {
+        resident(0xb0, "", &bitmap)
+    };
+    record(&mut disk, 1, 7, IN_USE, &[extension]);
+    let raw = &mut disk[MFT + RECORD..MFT + 2 * RECORD];
+    put64(raw, 32, reference(0, 1));
+    fs::write(path, disk).unwrap();
+}
+
+pub fn remove_mft_bitmap(path: &Path) {
+    let mut disk = fs::read(path).unwrap();
+    disk[MFT..MFT + RECORD].fill(0);
+    record(&mut disk, 0, 1, IN_USE, &[nonresident(0x80, "", 1, 4)]);
+    fs::write(path, disk).unwrap();
+}

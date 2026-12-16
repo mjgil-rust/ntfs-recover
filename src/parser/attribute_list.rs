@@ -29,22 +29,48 @@ pub struct AttrListEntry {
 /// The content may be resident (inline in the record) or already read from
 /// non-resident data runs. This function parses the list of entries.
 pub fn parse_attribute_list(content: &[u8]) -> Result<Vec<AttrListEntry>, ParseError> {
+    parse_list(content, false)
+}
+
+/// Require a complete attribute list before using it to locate volume metadata.
+pub fn parse_attribute_list_strict(content: &[u8]) -> Result<Vec<AttrListEntry>, ParseError> {
+    parse_list(content, true)
+}
+
+fn parse_list(content: &[u8], strict: bool) -> Result<Vec<AttrListEntry>, ParseError> {
     let mut entries = Vec::new();
     let mut pos = 0;
 
     while pos + 26 <= content.len() {
         let attr_type = read_u32_le(content, pos)?;
         if attr_type == 0xFFFF_FFFF || attr_type == 0 {
+            if attr_type == 0xFFFF_FFFF {
+                pos += 4;
+            }
             break;
         }
 
         let entry_length = read_u16_le(content, pos + 4)?;
         if entry_length < 26 || pos + entry_length as usize > content.len() {
+            if strict {
+                return Err(ParseError::Generic(format!(
+                    "invalid attribute list entry length at {pos:#x}"
+                )));
+            }
             break;
         }
 
         let name_length = read_u8(content, pos + 6)?;
         let name_offset = read_u8(content, pos + 7)?;
+        if strict
+            && name_length != 0
+            && (name_offset < 26
+                || u16::from(name_offset) + 2 * u16::from(name_length) > entry_length)
+        {
+            return Err(ParseError::Generic(format!(
+                "invalid attribute list name at {pos:#x}"
+            )));
+        }
         let start_vcn = read_u64_le(content, pos + 8)?;
         let mft_reference = read_u64_le(content, pos + 16)?;
         let mft_record_number = mft_reference & 0x0000_FFFF_FFFF_FFFF;
@@ -64,5 +90,10 @@ pub fn parse_attribute_list(content: &[u8]) -> Result<Vec<AttrListEntry>, ParseE
         pos += entry_length as usize;
     }
 
+    if strict && content[pos..].iter().any(|byte| *byte != 0) {
+        return Err(ParseError::Generic(format!(
+            "trailing data in attribute list at {pos:#x}"
+        )));
+    }
     Ok(entries)
 }

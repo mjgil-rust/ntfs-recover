@@ -322,3 +322,67 @@ fn refuses_to_patch_a_cross_linked_index_block() {
     assert!(!fixed.exists());
     assert_eq!(fs::read(&input).unwrap(), original);
 }
+
+#[test]
+fn reads_mft_bitmaps_in_extension_records() {
+    let scratch = Scratch::new();
+    let input = scratch.join("mft-extensions.img");
+    for split in [false, true] {
+        image(&input, true, false, false);
+        common::move_mft_bitmap(&input, split, false);
+        let original = fs::read(&input).unwrap();
+        let result = run(&["check", path(&input), "--json"]);
+        assert!(result.status.success(), "split={split}: {}", text(&result));
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["entries"], 2);
+        assert_eq!(report["findings"], serde_json::json!([]));
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+}
+
+#[test]
+fn rejects_a_stale_mft_bitmap_extension_reference() {
+    let scratch = Scratch::new();
+    let input = scratch.join("stale-extension.img");
+    image(&input, false, false, false);
+    common::move_mft_bitmap(&input, false, true);
+    let result = run(&["check", path(&input)]);
+    assert_eq!(result.status.code(), Some(1), "{}", text(&result));
+    assert!(
+        text(&result).contains("incorrect MFT extension reference"),
+        "{}",
+        text(&result)
+    );
+}
+
+#[test]
+fn forward_only_check_inspects_indexes_without_an_mft_allocation_bitmap() {
+    let scratch = Scratch::new();
+    let input = scratch.join("missing-bitmap.img");
+    let fixed = scratch.join("fixed.img");
+    image(&input, true, true, false);
+    common::remove_mft_bitmap(&input);
+    let original = fs::read(&input).unwrap();
+
+    let result = run(&["check", path(&input), "--forward-only", "--json"]);
+    assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["entries"], 3);
+    let kinds: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"MFT allocation bitmap unavailable"));
+    assert!(kinds.contains(&"index target sequence mismatch"));
+    assert!(!kinds.contains(&"stale reference"));
+
+    let strict = run(&["check", path(&input)]);
+    assert_eq!(strict.status.code(), Some(1), "{}", text(&strict));
+    assert!(text(&strict).contains("MFT allocation bitmap missing"));
+    let repair = run(&["repair-index", path(&input), "--output", path(&fixed)]);
+    assert!(!repair.status.success());
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), original);
+}

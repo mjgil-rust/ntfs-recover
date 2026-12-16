@@ -204,7 +204,7 @@ struct LeafEdit {
 }
 
 pub fn check(path: &Path, number: u64, forward_only: bool) -> Result<Report> {
-    let mut volume = Volume::open(open_source(path)?)?;
+    let mut volume = Volume::open(open_source(path)?, forward_only)?;
     Ok(inspect(&mut volume, number, forward_only)?.report)
 }
 
@@ -249,6 +249,14 @@ fn inspect(volume: &mut Volume, number: u64, forward_only: bool) -> Result<Inspe
         },
         edits: Vec::new(),
     };
+    if let Some(error) = volume.allocation_issue() {
+        inspection.report.findings.push(Finding {
+            kind: "MFT allocation bitmap unavailable",
+            name: None,
+            reference: None,
+            detail: format!("{error:#}. Forward checks use FILE headers only"),
+        });
+    }
     let parent = directory.reference(number);
     let mut indexed = HashSet::new();
     let root_stale = check_node(volume, &root, parent, &mut indexed, &mut inspection.report)?;
@@ -415,7 +423,8 @@ fn verify_entry(
         return Ok(false);
     }
 
-    if !volume.occupied(number) {
+    let occupied = volume.occupied(number);
+    if occupied == Some(false) {
         match volume.verify_free(number) {
             Ok(()) => {
                 report.findings.push(Finding::link(
@@ -447,16 +456,29 @@ fn verify_entry(
             return Ok(false);
         }
     };
-    if record.reference(number) != link.reference {
+    if !record.header.is_in_use() {
         report.findings.push(Finding::link(
-            "stale reference",
+            "index target marked unused",
+            link,
+            format!("MFT record {number}; allocation is unverified"),
+        ));
+        return Ok(false);
+    }
+    if record.reference(number) != link.reference {
+        let kind = if occupied == Some(true) {
+            "stale reference"
+        } else {
+            "index target sequence mismatch"
+        };
+        report.findings.push(Finding::link(
+            kind,
             link,
             format!(
                 "MFT record {number} now has sequence {}",
                 record.header.sequence_number
             ),
         ));
-        return Ok(true);
+        return Ok(occupied == Some(true));
     }
     if !record.header.is_base_record() {
         report.findings.push(Finding::link(
@@ -623,7 +645,7 @@ pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<
         file.metadata()?.is_file(),
         "index repair requires a regular partition image"
     );
-    let mut volume = Volume::open(file.try_clone()?)?;
+    let mut volume = Volume::open(file.try_clone()?, false)?;
     let plan = repair_plan(&mut volume, number)?;
     println!(
         "Remove {} stale index entr{} from MFT record {number}",
@@ -649,7 +671,7 @@ pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<
     file.seek(SeekFrom::Start(0))?;
     io::copy(&mut file, &mut copy).context("copy input partition image")?;
     copy.seek(SeekFrom::Start(0))?;
-    let mut volume = Volume::open(copy.try_clone()?)?;
+    let mut volume = Volume::open(copy.try_clone()?, false)?;
     ensure!(
         repair_plan(&mut volume, number)? == plan,
         "input image changed during copy"
@@ -662,7 +684,7 @@ pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<
     }
     copy.sync_all()?;
     copy.seek(SeekFrom::Start(0))?;
-    let mut volume = Volume::open(copy)?;
+    let mut volume = Volume::open(copy, false)?;
     let report = inspect(&mut volume, number, false)?.report;
     ensure!(
         report.findings.is_empty(),

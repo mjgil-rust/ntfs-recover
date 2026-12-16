@@ -77,7 +77,9 @@ the live MFT. By default it checks directory record 5 (the volume root).
 Use `--record` with the MFT number of a different directory. Supply a partition
 image or, on macOS, the raw partition device of a connected NTFS drive. Use
 an unmounted volume for a consistent diagnostic. `--forward-only` skips the MFT
-backlink scan and checks only names present in the index.
+backlink scan and checks only names present in the index. If the MFT allocation
+bitmap is unavailable, this mode reports the limitation and checks referenced
+FILE records without treating a sequence mismatch as a repairable stale entry.
 
 ```sh
 rust-ntfs-recover check partition.img
