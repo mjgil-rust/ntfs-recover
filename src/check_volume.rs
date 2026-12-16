@@ -57,7 +57,10 @@ impl Record {
             header.allocated_size as usize == bytes.len(),
             "invalid FILE record allocation"
         );
-        strict_fixups(&mut bytes, 48, first)?;
+        // Reused FILE records can retain the pre-3.1 header even on a newer volume.
+        // The legacy update sequence array starts immediately after its 42-byte header.
+        let fixup_start = if header.usa_offset == 42 { 42 } else { 48 };
+        strict_fixups(&mut bytes, fixup_start, first)?;
         let mut offset = first;
         let mut attrs = Vec::new();
         loop {

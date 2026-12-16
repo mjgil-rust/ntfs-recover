@@ -386,3 +386,17 @@ fn forward_only_check_inspects_indexes_without_an_mft_allocation_bitmap() {
     assert!(!fixed.exists());
     assert_eq!(fs::read(&input).unwrap(), original);
 }
+
+#[test]
+fn reads_bitmap_in_an_extension_with_a_legacy_mft_header() {
+    let scratch = Scratch::new();
+    let input = scratch.join("legacy-extension-header.img");
+    image(&input, true, false, false);
+    common::move_mft_bitmap(&input, false, false);
+    common::use_legacy_mft_extension_header(&input);
+    let original = fs::read(&input).unwrap();
+    let result = run(&["check", path(&input)]);
+    assert!(result.status.success(), "{}", text(&result));
+    assert!(text(&result).contains("directory index clean"));
+    assert_eq!(fs::read(&input).unwrap(), original);
+}

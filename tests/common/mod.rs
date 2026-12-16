@@ -379,3 +379,20 @@ pub fn remove_mft_bitmap(path: &Path) {
     record(&mut disk, 0, 1, IN_USE, &[nonresident(0x80, "", 1, 4)]);
     fs::write(path, disk).unwrap();
 }
+
+pub fn use_legacy_mft_extension_header(path: &Path) {
+    let mut disk = fs::read(path).unwrap();
+    let raw = &mut disk[MFT + RECORD..MFT + 2 * RECORD];
+    for sector in 1..=2 {
+        let original =
+            u16::from_le_bytes(raw[48 + sector * 2..50 + sector * 2].try_into().unwrap());
+        put16(raw, sector * 512 - 2, original);
+    }
+    let used = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
+    raw.copy_within(56..used, 48);
+    raw[used - 8..used].fill(0);
+    put16(raw, 20, 48);
+    put32(raw, 24, (used - 8) as u32);
+    protect(raw, 42);
+    fs::write(path, disk).unwrap();
+}
