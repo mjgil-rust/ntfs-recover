@@ -3,7 +3,7 @@ mod common;
 
 use std::{fs, path::Path, process::Command};
 
-use common::{put16, volume_check_image, Scratch, INDEX, MFT, RECORD};
+use common::{put16, put64, volume_check_image, Scratch, INDEX, MFT, RECORD};
 use serde_json::Value;
 
 fn check(path: &Path, expected_status: i32) -> Value {
@@ -87,17 +87,64 @@ fn checks_logfile_independently_of_the_volume_dirty_flag() {
 }
 
 #[test]
-fn reports_unclaimed_allocations_with_a_clean_journal() {
+fn reports_exact_allocation_ranges_across_bitmap_bytes() {
     let scratch = Scratch::new();
-    let source = scratch.join("unclaimed.img");
+    let source = scratch.join("bitmap.img");
     let mut image = volume_check_image(&source, false, false, false);
-    image[MFT + 6 * RECORD + 56 + 24 + 1] |= 0b0110;
+    let bitmap = MFT + 6 * RECORD + 56 + 24;
+    assert_eq!(&image[bitmap..bitmap + 2], &[0xff, 0x81]);
+    // Clear the two $LogFile clusters. Mark two unowned clusters allocated.
+    image[bitmap] ^= 0x80;
+    image[bitmap + 1] ^= 0x07;
     fs::write(&source, &image).unwrap();
     let report = check(&source, 2);
-    assert!(has(&report, "unclaimed_allocated_clusters"), "{report:#}");
     assert_eq!(report["allocation_comparison_complete"], true);
-    assert_eq!(report["finding_counts"]["unclaimed_allocated_clusters"], 1);
+    for (kind, range) in [
+        (
+            "claimed_clusters_marked_free",
+            "clusters 7..9 (end exclusive)",
+        ),
+        (
+            "unclaimed_allocated_clusters",
+            "clusters 9..11 (end exclusive)",
+        ),
+    ] {
+        assert_eq!(report["finding_counts"][kind], 1, "{report:#}");
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| { finding["kind"] == kind && finding["detail"] == range }),
+            "{report:#}"
+        );
+    }
     assert_eq!(fs::read(&source).unwrap(), image);
+}
+
+#[test]
+fn never_treats_ambiguous_restart_pages_as_clean() {
+    let scratch = Scratch::new();
+    let source = scratch.join("restart-pages.img");
+    let pending = volume_check_image(&source, false, true, false);
+    let older = 7 * 4096;
+    let newer = 8 * 4096;
+
+    for (name, first_lsn, first_clean, second_clean, state) in [
+        ("newer pending", 7, true, false, "may_need_replay"),
+        ("first page newest", 9, false, true, "may_need_replay"),
+        ("equal positions disagree", 8, true, false, "indeterminate"),
+    ] {
+        let mut image = pending.clone();
+        put64(&mut image, older + 56, first_lsn);
+        put16(&mut image, older + 70, if first_clean { 2 } else { 0 });
+        put16(&mut image, newer + 70, if second_clean { 2 } else { 0 });
+        fs::write(&source, &image).unwrap();
+        let report = check(&source, 2);
+        assert_eq!(report["logfile"]["state"], state, "{name}: {report:#}");
+        assert_eq!(report["allocation_comparison_complete"], false, "{name}");
+        assert_eq!(fs::read(&source).unwrap(), image, "{name}");
+    }
 }
 
 #[test]
@@ -138,4 +185,82 @@ fn reports_missing_index_links_and_stale_parent_generations() {
     assert!(has(&report, "missing index entry"), "{report:#}");
     assert!(has(&report, "invalid_file_name_parent"), "{report:#}");
     assert_eq!(fs::read(&source).unwrap(), image);
+}
+
+#[test]
+#[ignore = "run tests/check_journal_sample.sh with ntfsrecover, ntfscat, and ntfsls installed"]
+fn compares_real_journal_checkpoints_with_ntfsrecover() {
+    fn oracle(program: &str, args: &[&str], path: &Path) -> Vec<u8> {
+        let output = Command::new(program).args(args).arg(path).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{program}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        output.stdout
+    }
+
+    fn manifest(image: &Path, count: u8) -> Vec<Vec<u8>> {
+        let listed = String::from_utf8(oracle("ntfsls", &[], image)).unwrap();
+        let mut listed: Vec<_> = listed.lines().collect();
+        listed.sort_unstable();
+        let files: Vec<_> = (1..=count).map(|i| format!("file{i}.txt")).collect();
+        let mut names = vec!["$RECYCLE.BIN"];
+        names.extend(files.iter().map(String::as_str));
+        assert_eq!(listed, names);
+        files
+            .iter()
+            .map(|file| {
+                // ntfscat expects the image before the path within the filesystem.
+                let captured = Command::new("ntfscat")
+                    .arg(image)
+                    .arg(format!("/{file}"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    captured.status.success(),
+                    "{file}: {}",
+                    String::from_utf8_lossy(&captured.stderr)
+                );
+                captured.stdout
+            })
+            .collect()
+    }
+
+    let scratch = Scratch::new();
+    let source = scratch.join("pending.img");
+    let fixture =
+        std::env::var_os("NTFS_JOURNAL_SAMPLE").expect("run tests/check_journal_sample.sh");
+    let pending = fs::read(fixture).unwrap();
+    fs::write(&source, &pending).unwrap();
+    let report = check(&source, 2);
+    assert_eq!(report["dirty"], false);
+    assert_eq!(report["logfile"]["state"], "may_need_replay");
+    assert_eq!(report["allocation_comparison_complete"], false);
+    let contents = manifest(&source, 8);
+    assert_eq!(fs::read(&source).unwrap(), pending);
+
+    // The sample contains a pending checkpoint and historical file transactions.
+    // Play each scenario on a fresh copy with the independent NTFS-3G driver tool.
+    for (case, args, count, unchanged) in [
+        ("sync pending checkpoint", &[][..], 8, 8),
+        ("undo historical file creation", &["-u", "3"][..], 4, 4),
+        ("redo historical file creation", &["-p", "3"][..], 8, 4),
+    ] {
+        let image = scratch.join("oracle.img");
+        fs::write(&image, &pending).unwrap();
+        oracle("ntfsrecover", args, &image);
+        let report = check(&image, 0);
+        assert_eq!(report["logfile"]["state"], "clean", "{case}");
+        assert_eq!(report["allocation_comparison_complete"], true, "{case}");
+        // The historical redo reconstructs names and metadata. Compare data
+        // only for the files that survived the historical undo.
+        let observed = manifest(&image, count);
+        assert!(
+            observed[..unchanged] == contents[..unchanged],
+            "{case}: existing file contents changed"
+        );
+    }
+    assert_eq!(fs::read(source).unwrap(), pending);
 }

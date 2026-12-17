@@ -341,6 +341,15 @@ sudo cargo run --release -- extract /tmp/ntfs_test.img -o /tmp/ntfs_recovered
 
 The [MFT runlist verification](verify/README.md) uses Dafny to prove the layout model and compare generated cases with Rust.
 
+Run the independent image and journal fixtures with the NTFS-3G tools installed.
+
+```sh
+cargo test --release --locked --test check_images -- --ignored
+./tests/check_journal_sample.sh
+```
+
+The journal test downloads and verifies a temporary [LogFileParser sample by Joakim Schicht](https://github.com/jschicht/LogFileParser/releases/tag/v2.0.0.53). It checks a pending checkpoint with `fsck`, then uses NTFS-3G's `ntfsrecover` to generate independently replayed images. The Linux/glibc release suite also injects a failed flush and an interrupted sector write into `repair-link` on disposable images.
+
 ## License
 
 See repository for license details.

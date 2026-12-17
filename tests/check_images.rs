@@ -25,6 +25,19 @@ fn path(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+fn format_image(image: &Path, sector_size: &str) {
+    fs::File::create(image)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let formatter = std::env::var_os("NTFS_MKNTFS").unwrap_or_else(|| "mkntfs".into());
+    let result = Command::new(formatter)
+        .args(["-F", "-Q", "-s", sector_size, "-c", "4096", path(image)])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+}
+
 #[test]
 fn healthy_resident_and_allocated_indexes_are_read_only() {
     let scratch = Scratch::new();
@@ -36,6 +49,33 @@ fn healthy_resident_and_allocated_indexes_are_read_only() {
         assert!(text(&result).contains("clean"));
         assert_eq!(fs::read(&input).unwrap(), original);
     }
+}
+
+#[test]
+fn distinguishes_a_missing_hard_link_from_a_missing_file() {
+    let scratch = Scratch::new();
+    let input = scratch.join("hard-links.img");
+    let output = scratch.join("repaired.img");
+    let healthy = common::image_with_hard_link(&input, true);
+    let result = run(&["check", path(&input), "--json"]);
+    assert!(result.status.success(), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["entries"], 3);
+    assert_eq!(fs::read(&input).unwrap(), healthy);
+
+    let damaged = common::image_with_hard_link(&input, false);
+    let result = run(&["check", path(&input), "--json"]);
+    assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(report["entries"], 2);
+    assert_eq!(findings.len(), 1, "{report:#}");
+    assert_eq!(findings[0]["kind"], "missing index entry");
+    assert_eq!(findings[0]["name"], "Alias-é.txt");
+    let result = run(&["repair-index", path(&input), "--output", path(&output)]);
+    assert_eq!(result.status.code(), Some(1), "{}", text(&result));
+    assert!(!output.exists());
+    assert_eq!(fs::read(&input).unwrap(), damaged);
 }
 
 #[test]
@@ -245,17 +285,8 @@ fn checks_independently_formatted_ntfs_images() {
     let input = scratch.join("formatted.img");
     let payload = scratch.join("payload.txt");
     fs::write(&payload, b"external formatter oracle\n").unwrap();
-    let formatter = std::env::var_os("NTFS_MKNTFS").unwrap_or_else(|| "mkntfs".into());
     for sector in ["512", "4096"] {
-        fs::File::create(&input)
-            .unwrap()
-            .set_len(32 * 1024 * 1024)
-            .unwrap();
-        let formatted = Command::new(&formatter)
-            .args(["-F", "-Q", "-s", sector, "-c", "4096", path(&input)])
-            .output()
-            .unwrap();
-        assert!(formatted.status.success(), "{}", text(&formatted));
+        format_image(&input, sector);
         let copied = Command::new("ntfscp")
             .args([path(&input), path(&payload), "/Keep.txt"])
             .output()
@@ -341,6 +372,100 @@ fn checks_independently_formatted_ntfs_images() {
             assert!(text(&list).contains("Keep.txt"));
             assert!(!text(&list).contains("Hush.txt"));
         }
+    }
+}
+
+#[test]
+#[ignore = "requires mkntfs, ntfscp, ntfscat, and ntfsls"]
+fn checks_multiblock_directories_and_refuses_to_patch_an_unreadable_leaf() {
+    fn ntfs_tool(program: &str, args: &[&str]) -> Vec<u8> {
+        let result = Command::new(program)
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{program}: {}", text(&result));
+        result.stdout
+    }
+
+    let scratch = Scratch::new();
+    let input = scratch.join("multiblock.img");
+    let damaged = scratch.join("damaged.img");
+    let output = scratch.join("repaired.img");
+    let payload = scratch.join("payload.txt");
+    let names: Vec<_> = (0..72).map(|i| format!("entry-{i:03}-雪.txt")).collect();
+
+    for sector_size in ["512", "4096"] {
+        format_image(&input, sector_size);
+        for name in &names {
+            fs::write(&payload, format!("contents for {name}\n")).unwrap();
+            ntfs_tool(
+                "ntfscp",
+                &[path(&input), path(&payload), &format!("/{name}")],
+            );
+        }
+        let original = fs::read(&input).unwrap();
+        let result = run(&["check", path(&input), "--json"]);
+        assert!(result.status.success(), "{}", text(&result));
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(report["index_blocks"].as_u64().unwrap() > 1, "{report:#}");
+
+        let encoded_name: Vec<_> = names[0].encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let block_size = 4096;
+        let leaf = original
+            .chunks_exact(block_size)
+            .position(|block| {
+                block.starts_with(b"INDX")
+                    && block[36] == 0
+                    && block
+                        .windows(encoded_name.len())
+                        .any(|bytes| bytes == encoded_name)
+            })
+            .expect("the first user filename should be indexed in an allocated leaf");
+        let mut corrupted = original.clone();
+        // Break a protected sector trailer without changing the index payload.
+        corrupted[leaf * block_size + 510] ^= 1;
+        fs::write(&damaged, &corrupted).unwrap();
+
+        let result = run(&["fsck", "--check", path(&damaged), "--json"]);
+        assert_eq!(result.status.code(), Some(2), "{}", text(&result));
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| {
+                    finding["kind"] == "directory_index_unavailable"
+                        && finding["record"] == 5
+                        && finding["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("invalid INDX fixup")
+                }),
+            "{report:#}"
+        );
+        let result = run(&["repair-index", path(&damaged), "--output", path(&output)]);
+        assert_eq!(result.status.code(), Some(1), "{}", text(&result));
+        assert!(
+            text(&result).contains("invalid INDX fixup"),
+            "{}",
+            text(&result)
+        );
+        assert!(!output.exists());
+        assert_eq!(fs::read(&damaged).unwrap(), corrupted);
+
+        let listed = String::from_utf8(ntfs_tool("ntfsls", &[path(&input)])).unwrap();
+        let mut listed: Vec<_> = listed.lines().collect();
+        listed.sort_unstable();
+        assert_eq!(listed, names);
+        for name in &names {
+            assert_eq!(
+                ntfs_tool("ntfscat", &[path(&input), &format!("/{name}")]),
+                format!("contents for {name}\n").as_bytes()
+            );
+        }
+        assert_eq!(fs::read(&input).unwrap(), original);
     }
 }
 

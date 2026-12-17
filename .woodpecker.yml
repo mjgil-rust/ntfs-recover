@@ -13,5 +13,6 @@ steps:
       - cargo test --release --locked
       - cargo build --release --locked
       - apt-get update -qq
-      - apt-get install -y --no-install-recommends ntfs-3g
+      - apt-get install -y --no-install-recommends ntfs-3g curl unzip
       - cargo test --release --locked --test check_images -- --ignored
+      - ./tests/check_journal_sample.sh

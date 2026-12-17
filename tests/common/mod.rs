@@ -257,6 +257,39 @@ pub fn cross_link_index_cluster(path: &Path) {
     fs::write(path, disk).unwrap();
 }
 
+#[allow(dead_code)]
+pub fn image_with_hard_link(path: &Path, alias_indexed: bool) -> Vec<u8> {
+    let mut disk = volume_check_image(path, false, false, false);
+    let alias = "Alias-é.txt";
+    let slot = MFT + 8 * RECORD;
+    disk[slot..slot + RECORD].fill(0);
+    record(
+        &mut disk,
+        8,
+        4,
+        IN_USE,
+        &[
+            resident(0x30, "", &filename("Keep.txt")),
+            resident(0x30, "", &filename(alias)),
+            resident(0x80, "", b"keep me"),
+        ],
+    );
+    put16(&mut disk, slot + 18, 2);
+
+    let mut entries = Vec::new();
+    if alias_indexed {
+        entries.push(entry(8, 4, alias));
+    }
+    entries.extend([entry(8, 4, "Keep.txt"), entry(10, 2, "Other.txt")]);
+    let block = &mut disk[INDEX..INDEX + CLUSTER];
+    block.fill(0);
+    block[..4].copy_from_slice(b"INDX");
+    node(&mut block[24..], 40, &entries, None);
+    protect(block, 40);
+    fs::write(path, &disk).unwrap();
+    disk
+}
+
 /// Insert a stale alias before Keep.txt in an index created by mkntfs/ntfscp.
 pub fn inject_stale_alias(path: &Path) {
     let mut disk = fs::read(path).unwrap();

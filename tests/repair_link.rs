@@ -131,28 +131,121 @@ fn rejects_the_wrong_reference_or_pending_journal_before_writing() {
 }
 
 #[test]
-fn restores_an_interrupted_sector_write_but_rejects_unrelated_bytes() {
+fn restores_every_persisted_sector_combination_and_rejects_unrelated_bytes() {
     let scratch = Scratch::new();
     let path = scratch.join("source.img");
     let backup = scratch.join("backup.json");
     let args = ["--backup", backup.to_str().unwrap()];
     let original = fixture(&path, false);
     success(repair(&path, NAME, REFERENCE, &args));
-    let mut interrupted = fs::read(&path).unwrap();
+    let repaired = fs::read(&path).unwrap();
     let offset = MFT + 5 * RECORD;
-    interrupted[offset + 512..offset + RECORD]
-        .copy_from_slice(&original[offset + 512..offset + RECORD]);
-    fs::write(&path, &interrupted).unwrap();
+    let sector_size = 512;
+    let sectors = RECORD / sector_size;
+    assert_eq!(sectors, 2);
+    for sector in 0..sectors {
+        let start = offset + sector * sector_size;
+        assert_ne!(
+            original[start..start + sector_size],
+            repaired[start..start + sector_size]
+        );
+    }
+    for persisted in 0..(1 << sectors) {
+        let mut interrupted = original.clone();
+        for sector in 0..sectors {
+            if persisted & (1 << sector) != 0 {
+                let start = offset + sector * sector_size;
+                interrupted[start..start + sector_size]
+                    .copy_from_slice(&repaired[start..start + sector_size]);
+            }
+        }
+        for sector in 0..sectors {
+            let mut changed = interrupted.clone();
+            changed[offset + sector * sector_size + 300] ^= 1;
+            fs::write(&path, &changed).unwrap();
+            refused(run("restore-link", &path, &args), "original or replacement");
+            assert_eq!(fs::read(&path).unwrap(), changed, "mask {persisted:b}");
+        }
 
-    let mut changed = interrupted.clone();
-    changed[offset + 300] ^= 1;
-    fs::write(&path, &changed).unwrap();
-    refused(run("restore-link", &path, &args), "original or replacement");
-    assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::write(&path, &interrupted).unwrap();
+        for _ in 0..2 {
+            success(run("restore-link", &path, &args));
+            assert_eq!(fs::read(&path).unwrap(), original, "mask {persisted:b}");
+        }
+    }
+}
 
-    fs::write(&path, &interrupted).unwrap();
-    success(run("restore-link", &path, &args));
-    assert_eq!(fs::read(&path).unwrap(), original);
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn repair_restores_after_a_failed_flush_or_an_interrupted_write() {
+    let scratch = Scratch::new();
+    let library = scratch.join("repair-faults.so");
+    let faults = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/repair_faults.c");
+    success(
+        Command::new("cc")
+            .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o"])
+            .arg(&library)
+            .arg(faults)
+            .arg("-ldl")
+            .output()
+            .unwrap(),
+    );
+
+    let reference = scratch.join("reference.img");
+    let reference_backup = scratch.join("reference.json");
+    let original = fixture(&reference, false);
+    success(repair(
+        &reference,
+        NAME,
+        REFERENCE,
+        &["--backup", reference_backup.to_str().unwrap()],
+    ));
+    let repaired = fs::read(&reference).unwrap();
+
+    let path = scratch.join("source.img");
+    for mode in ["crash-after-sector", "fail-flush"] {
+        let backup = scratch.join(&format!("{mode}.json"));
+        fs::write(&path, &original).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+            .env("LD_PRELOAD", &library)
+            .env("NTFS_TEST_FAULT_IMAGE", &path)
+            .env("NTFS_TEST_FAULT_MODE", mode)
+            .arg("repair-link")
+            .arg(&path)
+            .args([
+                "--record",
+                "5",
+                "--name",
+                NAME,
+                "--reference",
+                REFERENCE,
+                "--backup",
+            ])
+            .arg(&backup)
+            .output()
+            .unwrap();
+        assert!(
+            backup.is_file(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if mode == "crash-after-sector" {
+            assert_eq!(output.status.code(), Some(75), "{output:?}");
+            let offset = MFT + 5 * RECORD;
+            let mut interrupted = original.clone();
+            interrupted[offset..offset + 512].copy_from_slice(&repaired[offset..offset + 512]);
+            assert_eq!(fs::read(&path).unwrap(), interrupted);
+        } else {
+            refused(output, "sync repaired image");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        success(run(
+            "restore-link",
+            &path,
+            &["--backup", backup.to_str().unwrap()],
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
 }
 
 #[test]
