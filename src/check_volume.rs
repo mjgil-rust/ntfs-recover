@@ -18,7 +18,7 @@ use crate::parser::mft_record::{parse_mft_record_header, MftRecordHeader};
 pub const ATTR_BITMAP: u32 = 0xb0;
 pub const RECORD_MASK: u64 = (1 << 48) - 1;
 // NTFS protects each 512-byte transfer unit, even on 4 KiB logical sectors.
-const UPDATE_STRIDE: usize = 512;
+pub(crate) const UPDATE_STRIDE: usize = 512;
 const MFT_BITMAP_LIMIT: u64 = 64 * 1024 * 1024;
 const ATTRIBUTE_LIST_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -30,7 +30,7 @@ pub struct Volume {
     mft: Stream,
     allocation: Result<Vec<u8>>,
     mft_extents: Vec<(u64, u16)>,
-    overlay: Option<(u64, Vec<u8>)>,
+    overlay: Vec<(u64, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -47,8 +47,28 @@ pub struct Record {
 }
 
 impl Record {
-    fn parse(mut bytes: Vec<u8>) -> Result<Self> {
+    pub(crate) fn parse(mut bytes: Vec<u8>) -> Result<Self> {
         let header = parse_mft_record_header(&bytes)?;
+        let (first, used) = Self::bounds(&bytes, &header)?;
+        // Reused FILE records can retain the pre-3.1 header even on a newer volume.
+        let fixup_start = if header.usa_offset == 42 { 42 } else { 48 };
+        strict_fixups(&mut bytes, fixup_start, first)?;
+        let attrs = Self::attributes_at(&bytes, first, used)?;
+        Ok(Self {
+            bytes,
+            header,
+            attrs,
+        })
+    }
+
+    /// Validate attributes whose update-sequence fixups have already been applied.
+    pub(crate) fn decoded_attributes(bytes: &[u8]) -> Result<Vec<Attribute>> {
+        let header = parse_mft_record_header(bytes)?;
+        let (first, used) = Self::bounds(bytes, &header)?;
+        Self::attributes_at(bytes, first, used)
+    }
+
+    fn bounds(bytes: &[u8], header: &MftRecordHeader) -> Result<(usize, usize)> {
         let first = usize::from(header.first_attribute_offset);
         let used = header.real_size as usize;
         ensure!(
@@ -59,10 +79,10 @@ impl Record {
             header.allocated_size as usize == bytes.len(),
             "invalid FILE record allocation"
         );
-        // Reused FILE records can retain the pre-3.1 header even on a newer volume.
-        // The legacy update sequence array starts immediately after its 42-byte header.
-        let fixup_start = if header.usa_offset == 42 { 42 } else { 48 };
-        strict_fixups(&mut bytes, fixup_start, first)?;
+        Ok((first, used))
+    }
+
+    fn attributes_at(bytes: &[u8], first: usize, used: usize) -> Result<Vec<Attribute>> {
         let mut offset = first;
         let mut attrs = Vec::new();
         loop {
@@ -95,11 +115,7 @@ impl Record {
             attrs.push(attr);
             offset = end;
         }
-        Ok(Self {
-            bytes,
-            header,
-            attrs,
-        })
+        Ok(attrs)
     }
 
     pub fn named<'a>(&'a self, kind: u32, name: &str) -> Result<Option<&'a Attribute>> {
@@ -292,7 +308,15 @@ impl Stream {
 }
 
 impl Volume {
-    pub fn open(mut file: File, forward_only: bool) -> Result<Self> {
+    pub fn open(file: File, forward_only: bool) -> Result<Self> {
+        Self::open_with_overlay(file, forward_only, Vec::new())
+    }
+
+    pub(crate) fn open_with_overlay(
+        mut file: File,
+        forward_only: bool,
+        overlay: Vec<(u64, Vec<u8>)>,
+    ) -> Result<Self> {
         let (bytes, device_block) = geometry(&file)?;
         let mut boot_bytes = vec![0; device_block.max(512) as usize];
         file.seek(SeekFrom::Start(0))?;
@@ -330,7 +354,7 @@ impl Volume {
             mft: Stream::default(),
             allocation: Ok(Vec::new()),
             mft_extents: Vec::new(),
-            overlay: None,
+            overlay,
         };
         let mut bytes = vec![0; record_size];
         volume.read_at(start, &mut bytes)?;
@@ -492,6 +516,27 @@ impl Volume {
 
     pub fn allocation_issue(&self) -> Option<&anyhow::Error> {
         self.allocation.as_ref().err()
+    }
+
+    pub(crate) fn scan_fragments(&self) -> Vec<crate::types::MftFragment> {
+        let cluster = u64::from(self.boot.cluster_size);
+        let record = u64::from(self.boot.mft_record_size);
+        let mut logical = 0u64;
+        let mut fragments = Vec::new();
+        for run in &self.mft.runs {
+            let bytes = run.cluster_count * cluster;
+            // A partial FILE at an extent edge cannot be inferred by the
+            // physical scanner. Its header remains a separate candidate.
+            if logical.is_multiple_of(record) {
+                fragments.push(crate::types::MftFragment {
+                    logical_start: logical / record,
+                    cluster_start: run.cluster_offset,
+                    cluster_count: run.cluster_count,
+                });
+            }
+            logical += bytes;
+        }
+        fragments
     }
 
     pub fn occupied(&self, number: u64) -> Option<bool> {
@@ -701,7 +746,7 @@ impl Volume {
     }
 
     pub(crate) fn overlay(&mut self, patch: Option<(u64, Vec<u8>)>) {
-        self.overlay = patch;
+        self.overlay = patch.into_iter().collect();
     }
 
     pub(crate) fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
@@ -709,20 +754,8 @@ impl Volume {
             .checked_add(bytes.len() as u64)
             .context("disk offset overflow")?;
         ensure!(end <= self.bytes, "disk read outside the partition");
-        let block = self.device_block;
-        if offset.is_multiple_of(block) && end.is_multiple_of(block) {
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.read_exact(bytes)?;
-        } else {
-            let start = offset / block * block;
-            let rounded_end = end.div_ceil(block) * block;
-            let mut buffer = vec![0; (rounded_end - start) as usize];
-            self.file.seek(SeekFrom::Start(start))?;
-            self.file.read_exact(&mut buffer)?;
-            let prefix = (offset - start) as usize;
-            bytes.copy_from_slice(&buffer[prefix..prefix + bytes.len()]);
-        }
-        if let Some((start, replacement)) = &self.overlay {
+        read_source_at(&mut self.file, self.device_block, self.bytes, offset, bytes)?;
+        for (start, replacement) in &self.overlay {
             let first = offset.max(*start);
             let last = end.min(start + replacement.len() as u64);
             if first < last {
@@ -733,6 +766,33 @@ impl Volume {
         }
         Ok(())
     }
+}
+
+/// Bounded, device-aligned reads, including from a volume whose MFT cannot open.
+pub(crate) fn read_source_at(
+    file: &mut File,
+    block: u64,
+    size: u64,
+    offset: u64,
+    bytes: &mut [u8],
+) -> Result<()> {
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .context("disk offset overflow")?;
+    ensure!(end <= size, "disk read outside the partition");
+    if offset.is_multiple_of(block) && end.is_multiple_of(block) {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)?;
+    } else {
+        let start = offset / block * block;
+        let rounded_end = end.div_ceil(block) * block;
+        let mut buffer = vec![0; (rounded_end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer)?;
+        let prefix = (offset - start) as usize;
+        bytes.copy_from_slice(&buffer[prefix..prefix + bytes.len()]);
+    }
+    Ok(())
 }
 
 fn listed_attribute<'a>(record: &'a Record, entry: &AttrListEntry) -> Result<&'a Attribute> {
@@ -801,19 +861,44 @@ pub(crate) fn source_path(path: &Path) -> Result<std::path::PathBuf> {
             return Ok(canonical);
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_block_device() {
+            return Ok(path.canonicalize()?);
+        }
+    }
     ensure!(meta.is_file(), "specify a regular NTFS partition image");
     Ok(path.canonicalize()?)
 }
 
-fn geometry(file: &File) -> Result<(u64, u64)> {
+pub(crate) fn geometry(file: &File) -> Result<(u64, u64)> {
     let meta = file.metadata()?;
     if meta.is_file() {
         return Ok((meta.len(), 1));
     }
     #[cfg(target_os = "macos")]
     return macos_geometry(file);
-    #[cfg(not(target_os = "macos"))]
-    anyhow::bail!("physical partition checks are supported on macOS")
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        }
+        let mut block = 0u32;
+        // Linux BLKSSZGET. Query the device's logical I/O block, independently
+        // of the boot sector, then obtain the size from the open block device.
+        if unsafe { ioctl(file.as_raw_fd(), 0x1268, &mut block as *mut u32) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("read Linux device block size");
+        }
+        ensure!(
+            matches!(block, 512 | 1024 | 2048 | 4096),
+            "unsupported device block size {block}"
+        );
+        return Ok((file.try_clone()?.seek(SeekFrom::End(0))?, u64::from(block)));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    anyhow::bail!("physical partition checks are supported on macOS and Linux")
 }
 
 #[cfg(target_os = "macos")]

@@ -343,6 +343,15 @@ pub(crate) fn read_volume_flags(volume: &mut Volume) -> Result<u16> {
 }
 
 fn check_mirror(volume: &mut Volume, report: &mut Report) -> Result<()> {
+    for number in mirror_mismatches(volume)? {
+        report.note("mft_mirror_mismatch", Some(number), || {
+            "$MFT and $MFTMirr differ or fail fixup validation".into()
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn mirror_mismatches(volume: &mut Volume) -> Result<Vec<u64>> {
     let record = volume.file_record(1)?;
     ensure!(record.header.is_in_use(), "$MFTMirr record is unused");
     let attr = record
@@ -364,6 +373,7 @@ fn check_mirror(volume: &mut Volume, report: &mut Report) -> Result<()> {
                 .context("$MFTMirr offset overflow")?,
         "$MFTMirr mapping does not match boot sector"
     );
+    let mut mismatches = Vec::new();
     for number in 0..expected {
         let mut mirror = vec![0; size as usize];
         volume.read_stream(&stream, number * size, &mut mirror)?;
@@ -373,15 +383,13 @@ fn check_mirror(volume: &mut Volume, report: &mut Report) -> Result<()> {
             normalized_mirror_record(&mut mirror),
         ) {
             (Ok(primary), Ok(mirror)) if primary == mirror => {}
-            _ => report.note("mft_mirror_mismatch", Some(number), || {
-                "$MFT and $MFTMirr differ or fail fixup validation".into()
-            }),
+            _ => mismatches.push(number),
         }
     }
-    Ok(())
+    Ok(mismatches)
 }
 
-fn normalized_mirror_record(bytes: &mut [u8]) -> Result<&[u8]> {
+pub(crate) fn normalized_mirror_record(bytes: &mut [u8]) -> Result<&[u8]> {
     let header = crate::parser::mft_record::parse_mft_record_header(bytes)?;
     let used = header.real_size as usize;
     let start = usize::from(header.usa_offset);

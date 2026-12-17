@@ -1,13 +1,15 @@
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use glob::Pattern;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
 
-use crate::types::{DirectoryTree, FileEntry};
+use crate::check_volume::{geometry, read_source_at, Record};
+use crate::directory_index::TemporaryImage;
+use crate::types::{DirectoryTree, FileEntry, ScannedRecord};
 
 /// Options for file extraction.
 pub struct ExtractOptions {
@@ -23,8 +25,9 @@ pub struct ExtractOptions {
 
 /// Phase 3: Extract files from the raw disk using the reconstructed tree.
 pub fn extract_files(
-    device_path: &Path,
+    source: Option<File>,
     tree: &DirectoryTree,
+    records: &[ScannedRecord],
     cluster_size: u32,
     opts: &ExtractOptions,
 ) -> Result<()> {
@@ -81,7 +84,8 @@ pub fn extract_files(
     fs::create_dir_all(&opts.output_dir).context("failed to create output directory")?;
 
     // Open the device/image once.
-    let mut device = File::open(device_path).context("failed to open device/image for reading")?;
+    let mut device = source.context("extraction requires a verified source")?;
+    let (bytes, block) = geometry(&device)?;
 
     let pb = ProgressBar::new(files_to_extract.len() as u64);
     pb.set_style(
@@ -95,8 +99,17 @@ pub fn extract_files(
     let mut failed = 0u64;
 
     for entry in &files_to_extract {
-        match extract_single_file(&mut device, entry, cluster_size, &opts.output_dir, opts.no_dirs)
-        {
+        let bounds = (bytes, block);
+        match verify_file_records(&mut device, bounds, entry, records).and_then(|()| {
+            extract_single_file(
+                &mut device,
+                bounds,
+                entry,
+                cluster_size,
+                &opts.output_dir,
+                opts.no_dirs,
+            )
+        }) {
             Ok(()) => extracted += 1,
             Err(e) => {
                 warn!(
@@ -110,101 +123,140 @@ pub fn extract_files(
         pb.inc(1);
     }
 
-    pb.finish_with_message(format!(
-        "Extracted: {}, Failed: {}",
-        extracted, failed
-    ));
+    pb.finish_with_message(format!("Extracted: {}, Failed: {}", extracted, failed));
 
     info!(
         "Extraction complete: {} extracted, {} failed",
         extracted, failed
     );
+    ensure!(
+        failed == 0,
+        "extraction incomplete: {failed} files could not be recovered"
+    );
+    Ok(())
+}
+
+fn verify_file_records(
+    device: &mut File,
+    (size, block): (u64, u64),
+    entry: &FileEntry,
+    records: &[ScannedRecord],
+) -> Result<()> {
+    for &offset in &entry.record_offsets {
+        let index = records
+            .binary_search_by_key(&offset, |record| record.disk_offset)
+            .map_err(|_| anyhow::anyhow!("missing saved FILE evidence at {offset:#x}"))?;
+        let cached = &records[index].raw_data;
+        let mut raw = vec![0; cached.len()];
+        read_source_at(device, block, size, offset, &mut raw)?;
+        let current = Record::parse(raw)
+            .with_context(|| format!("FILE record at {offset:#x} changed since the scan"))?;
+        ensure!(
+            &current.bytes == cached,
+            "FILE record at {offset:#x} changed since the scan"
+        );
+    }
     Ok(())
 }
 
 /// Extract a single file to the output directory.
 fn extract_single_file(
     device: &mut File,
+    (device_bytes, block): (u64, u64),
     entry: &FileEntry,
     cluster_size: u32,
     output_dir: &Path,
     flatten: bool,
 ) -> Result<()> {
-    let rel_path = entry.full_path.as_deref().unwrap_or(&entry.filename);
-
-    let output_path = if flatten {
-        // Flatten: use just the filename, handling conflicts.
-        output_dir.join(sanitize_filename(&entry.filename))
-    } else {
-        let sanitized = sanitize_path(rel_path);
-        output_dir.join(&sanitized)
-    };
-
-    // Handle filename conflicts.
-    let output_path = ensure_unique_path(&output_path);
-
-    // Create parent directories.
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).context("failed to create parent directories")?;
+    ensure!(
+        !entry.is_compressed && !entry.is_encrypted,
+        "compressed or encrypted DATA is unsupported"
+    );
+    if let Some(error) = &entry.data_error {
+        anyhow::bail!("{error}");
     }
 
-    let mut out_file = File::create(&output_path).context("failed to create output file")?;
+    let rel_path = if flatten {
+        sanitize_filename(&entry.filename)
+    } else {
+        sanitize_path(entry.full_path.as_deref().unwrap_or(&entry.filename))
+    };
+    let rel_path = if rel_path.is_empty() || rel_path == "." || rel_path == ".." {
+        format!("record-{}", entry.mft_record_number)
+    } else {
+        rel_path
+    };
+    let output_path = ensure_unique_path(&output_dir.join(rel_path));
+    let root = output_dir.canonicalize()?;
+    let mut parent = root;
+    if let Some(relative) = output_path.strip_prefix(output_dir)?.parent() {
+        for component in relative.components() {
+            parent.push(component.as_os_str());
+            match fs::create_dir(&parent) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).context("create recovery directory"),
+            }
+            ensure!(
+                fs::symlink_metadata(&parent)?.is_dir(),
+                "recovery path contains a symlink or nondirectory"
+            );
+        }
+    }
 
+    let (temporary, mut file) = TemporaryImage::create(&output_path)?;
     if let Some(resident) = &entry.resident_data {
-        // Resident data: write directly.
-        out_file
-            .write_all(resident)
-            .context("failed to write resident data")?;
-    } else if !entry.data_runs.is_empty() {
-        // Non-resident data: read from disk using data runs.
-        let mut remaining = entry.file_size;
-        let cs = cluster_size as u64;
-
+        file.write_all(resident)?;
+    } else {
+        let cluster = u64::from(cluster_size);
+        let mut remaining = entry.initialized_size;
+        let mut buffer = vec![0u8; 1024 * 1024];
         for run in &entry.data_runs {
             if remaining == 0 {
                 break;
             }
-
-            if run.is_sparse {
-                // Sparse run: write zeros.
-                let bytes = (run.cluster_count * cs).min(remaining);
-                let zeros = vec![0u8; bytes.min(1024 * 1024) as usize];
-                let mut written = 0u64;
-                while written < bytes {
-                    let chunk = (bytes - written).min(zeros.len() as u64) as usize;
-                    out_file.write_all(&zeros[..chunk])?;
-                    written += chunk as u64;
-                }
-                remaining -= bytes;
-                continue;
+            let length = run
+                .cluster_count
+                .checked_mul(cluster)
+                .context("DATA run length overflow")?;
+            let offset = run
+                .cluster_offset
+                .checked_mul(cluster)
+                .context("DATA run offset overflow")?;
+            let count = length.min(remaining);
+            if !run.is_sparse {
+                ensure!(
+                    offset <= device_bytes && length <= device_bytes - offset,
+                    "DATA run extends beyond the source"
+                );
             }
-
-            let disk_offset = run.cluster_offset * cs;
-            device.seek(SeekFrom::Start(disk_offset))?;
-
-            let total_bytes = run.cluster_count * cs;
-            let to_read = total_bytes.min(remaining);
-
-            // Read in 1 MB chunks.
-            let mut buf = vec![0u8; (1024 * 1024).min(to_read as usize)];
-            let mut read_so_far = 0u64;
-
-            while read_so_far < to_read {
-                let chunk_size = (to_read - read_so_far).min(buf.len() as u64) as usize;
-                let n = device.read(&mut buf[..chunk_size])?;
-                if n == 0 {
-                    warn!("Unexpected EOF reading data run");
-                    break;
+            for pos in (0..count).step_by(buffer.len()) {
+                let size = (count - pos).min(buffer.len() as u64) as usize;
+                let chunk = &mut buffer[..size];
+                if run.is_sparse {
+                    chunk.fill(0);
+                } else {
+                    read_source_at(device, block, device_bytes, offset + pos, chunk)
+                        .context("incomplete DATA run")?;
                 }
-                out_file.write_all(&buf[..n])?;
-                read_so_far += n as u64;
+                file.write_all(chunk)?;
             }
-
-            remaining -= read_so_far;
+            remaining -= count;
+        }
+        ensure!(
+            remaining == 0,
+            "DATA runs do not cover all initialized file bytes"
+        );
+        if entry.initialized_size < entry.file_size {
+            file.set_len(entry.file_size)?;
         }
     }
-    // else: empty file, nothing to write.
-
+    ensure!(
+        file.metadata()?.len() == entry.file_size,
+        "extracted file length differs from the declared size"
+    );
+    file.sync_all()?;
+    fs::hard_link(&temporary.0, &output_path).context("publish complete recovered file")?;
     debug!("Extracted: {}", output_path.display());
     Ok(())
 }
@@ -278,10 +330,7 @@ fn ensure_unique_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
 
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|e| e.to_str());
     let parent = path.parent().unwrap_or(Path::new("."));
 

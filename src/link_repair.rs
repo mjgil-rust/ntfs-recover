@@ -207,6 +207,8 @@ impl Target {
     fn open(source: &Path, write: bool) -> Result<Self> {
         let path = source_path(source)?;
         let info = path.metadata()?;
+        #[cfg(not(target_os = "macos"))]
+        ensure!(!write || info.is_file(), "physical link repair requires macOS Disk Arbitration");
         #[cfg(target_os = "macos")]
         let claim = if write && !info.is_file() {
             Some(crate::macos_disk::Claim::new(&path)?)

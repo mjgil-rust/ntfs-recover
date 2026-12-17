@@ -10,13 +10,13 @@ When an NTFS volume's MFT is corrupted — both the primary `$MFT` and its mirro
 
 Recovery happens in four phases:
 
-1. **Scan** — Reads the entire raw disk at every 1024-byte boundary looking for `FILE` signatures. Validates each candidate record, applies fixup arrays, and saves results to a resumable `.rntfs` index file.
+1. **Scan** — Reads the partition at 512-byte boundaries looking for `FILE` signatures. Validates each candidate record, applies fixup arrays, and saves results to a resumable `.rntfs` index file.
 
 2. **Rebuild** — Parses the `$FILE_NAME` and `$DATA` attributes from every found record. Reconstructs the full directory tree by following parent references. Handles duplicate records, orphaned files, extension records for large/fragmented files, and circular references.
 
 3. **Extract** — Reads file data from the raw disk using decoded data runs (or copies resident data directly from the MFT record for small files). Writes everything to an output directory preserving the original folder structure.
 
-4. **Repair** — Reconstructs the `$MFT`'s own data run list from scan results, then patches it in-place into the existing MFT record 0 on disk. Only the data runs are replaced — all other attributes (`$ATTRIBUTE_LIST`, `$BITMAP`, `$FILE_NAME`, `$STANDARD_INFORMATION`) are preserved. The tool automatically detects when the MFT spans multiple records (via `$ATTRIBUTE_LIST` pointing to extension records like record 15), and only reconstructs the portion belonging to record 0. Once the data runs are valid again, `ntfsfix` can correct the `$MFTMirr` and the volume becomes mountable.
+4. **Repair** — Compares the primary and mirrored MFT bootstrap records. It can reconstruct the base `$DATA` extent from a complete, unambiguous scan. Preview the plan or publish a verified new partition image.
 
 Each phase saves its state so the expensive scan doesn't need to be repeated. Scanning is resumable — if interrupted, it picks up where it left off.
 
@@ -166,49 +166,32 @@ against the volume and accepts sectors matching the saved original or replacemen
 sudo rust-ntfs-recover restore-link /dev/rdiskNsM --backup ./trash-link-backup.json
 ```
 
-### Repair the MFT (make volume mountable again)
+### Preview or repair the MFT
 
-The `--reconstruct` flag tells the repairer to build a new data run list from
-the scan results rather than using the (corrupted) runs already in record 0:
+Build a source-bound scan of the unmounted partition. The same scan file
+can be listed offline or used to read matching files from its source.
 
-```bash
-# Dry run first — see the fragment comparison and what would be written
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct --dry-run
-
-# Repair record 0 (backs up original automatically)
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct
-
-# Custom backup path
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct \
-    --backup /safe/location/mft_record0_original.bin
-
-# Also fix the $MFTMirr
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct --fix-mirror
+```sh
+rust-ntfs-recover scan partition.img --scan-file partition.rntfs
+rust-ntfs-recover repair partition.img --scan-file partition.rntfs
+rust-ntfs-recover repair partition.img --scan-file partition.rntfs --output repaired.img
+rust-ntfs-recover fsck --check repaired.img
 ```
 
-After repair, run ntfsfix to sync the mirror and clear the journal, then mount:
-```bash
-sudo ntfsfix /dev/nvme1n1p1
-sudo mount -t ntfs-3g -o ro /dev/nvme1n1p1 /mnt/recovered
-```
+The repair command reads the primary and mirror independently and validates
+the proposed MFT mapping, including reachable extension records. It uses a
+verified mirror to recover an unusable primary when the evidence agrees.
+Use `--reconstruct` to try deriving record 0's own DATA mapping when neither
+copy can bootstrap. That operation requires complete, unambiguous evidence
+for each cluster in the extent. Use `--fix-mirror` to include mirror record 0
+when the plan also needs to change that copy.
 
-#### How repair works
-
-The repairer patches the existing record 0 in-place. It reads the record from
-disk, locates the unnamed `$DATA` attribute, replaces only the data run bytes
-within that attribute, and writes the record back. All other attributes
-(`$ATTRIBUTE_LIST`, `$BITMAP`, `$FILE_NAME`, `$STANDARD_INFORMATION`) and the
-record header are preserved. This is critical for MFTs that span multiple
-records via `$ATTRIBUTE_LIST` — the tool detects the VCN boundary from record
-0's `$DATA` header and only reconstructs fragments within that range.
-
-#### Restoring from backup
-
-The backup is a raw 1024-byte copy of the original record 0. To restore:
-```bash
-# MFT record 0 is at byte offset 0x4000 (cluster 4 * 4096)
-sudo dd if=mft_record0_backup.bin of=/dev/nvme1n1p1 bs=1024 seek=16 conv=notrunc
-```
+`repair` previews by default. `--output` stages a full partition copy and
+publishes it at a new path after rereading the repair and checking the MFT
+bootstrap and mirrored records. It requires storage for the full copy. Save
+the original and replacement sectors separately by supplying a new
+`--backup` path with `--output`. Keep the original source for recovery.
+Use `fsck --check` for a broader consistency report on the output.
 
 ### Works with disk images too
 
@@ -245,15 +228,16 @@ Extract Options:
       --dry-run                  Show what would be extracted
 
 Repair Options:
-      --reconstruct              Rebuild data runs from scan results (required for corrupted runs)
-      --dry-run                  Show what would be written without modifying disk
-      --backup <PATH>            Custom path for record 0 backup
-      --fix-mirror               Also repair $MFTMirr
+      --reconstruct              Reconstruct record 0 DATA if both copies fail
+      --dry-run                  Preview the repair (the default)
+      --output <PATH>            Publish a verified new partition image
+      --backup <PATH>            Save original and replacement sectors with --output
+      --fix-mirror               Include mirror record 0 when needed
 ```
 
 ## Architecture
 
-~3,500 lines of Rust across five modules and a custom NTFS parser:
+The recovery commands use a custom NTFS parser:
 
 ```
 src/
@@ -261,7 +245,7 @@ src/
 ├── scanner.rs           Phase 1 — raw disk scan with parallel chunk processing
 ├── rebuilder.rs         Phase 2 — MFT record parsing and directory tree reconstruction
 ├── extractor.rs         Phase 3 — file data extraction using data runs
-├── repairer.rs          Phase 4 — MFT record 0 reconstruction and disk write
+├── repairer.rs          Phase 4 — MFT repair planning and verified image output
 ├── types.rs             Shared data structures (ScannedRecord, FileEntry, DirectoryTree)
 └── parser/
     ├── boot_sector.rs   NTFS boot sector / BPB parsing (cluster size detection)
@@ -279,32 +263,36 @@ src/
 
 The existing Rust `ntfs` crate expects a well-formed, mountable NTFS volume — it reads the boot sector, locates `$MFT` via its data run list, and traverses top-down. That's exactly the path that's broken when the MFT is corrupted. This tool needs to:
 
-- Scan raw disk at every 1024-byte boundary (no valid MFT entry point)
+- Scan raw disk at 512-byte boundaries when direct MFT access is unavailable
 - Parse records that might be partially corrupted (best-effort, not strict validation)
 - Skip broken attributes and continue with the next one
 - Handle negative absolute offsets in data runs gracefully (stop and return partial results)
 
-All parsing takes `&[u8]` slices with bounds checking everywhere. No `unsafe` code. No panics on untrusted data.
+The parser uses checked byte ranges. Platform device access uses system calls.
 
 ## Scan File Format
 
-Scan results are saved in a custom binary format (`.rntfs`, version 4) with a 64-byte header containing disk geometry and scan progress, followed by an MFT fragment table and length-prefixed bincode batches of records. This enables:
+New `.rntfs` caches (version 5) bind the source length, boot sector and
+available record-0 copies to durable, checksummed scan checkpoints. Resume
+continues from the last complete checkpoint. A source mismatch preserves the
+existing cache. Use a new scan path when the source changes.
 
-- **Resumable scans** — if interrupted, the scan continues from the last flushed offset
-- **Separate phases** — scan once, then list/extract as many times as needed
-- **Progress tracking** — the header stores how far the scan has gotten
+`list` accepts older scan files and reports their limitations. Resume, repair
+and extraction use source-bound scans. Extraction rechecks each selected
+file's metadata against the source and publishes a file only after writing
+all its declared bytes. An incomplete extraction returns a nonzero status.
 
 ## Performance
 
 - Scans in 64 MB chunks using parallel processing (rayon) across 1 MB sub-chunks
-- MFT fragment map parsed from `$MFT` record 0 for accurate logical record number resolution
+- Validated MFT stream and extension records provide logical record numbers when available
 - Files sorted by first data run cluster before extraction to minimize disk seeking
 - Progress bars with ETA via indicatif
 - Targets ~500 MB/s sequential read throughput on NVMe
 
 ## Edge Cases Handled
 
-- Duplicate MFT record numbers (prefers in-use over deleted, then highest sequence number)
+- Duplicate MFT record numbers (prefers the verified MFT mapping and reports ambiguous copies)
 - Orphaned files with missing parents (placed under `__ORPHANED__/`)
 - Circular parent references (detected and broken with `__CYCLE__/`)
 - Resident data (small files stored directly in the MFT record)
@@ -314,7 +302,7 @@ Scan results are saved in a custom binary format (`.rntfs`, version 4) with a 64
 - Filename conflict resolution (appends `_1`, `_2`, etc.)
 - Filename sanitization for the output filesystem
 - Corrupted boot sector (falls back to defaults: 512-byte sectors, 4096-byte clusters)
-- Truncated or corrupted scan files (reads as many valid batches as possible)
+- Interrupted scans (resumes a valid checkpoint and rejects checksum failures)
 
 ## Limitations
 

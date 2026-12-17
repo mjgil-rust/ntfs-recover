@@ -283,6 +283,35 @@ fn checks_independently_formatted_ntfs_images() {
         assert_eq!(report["directories_checked"], 2);
         assert_eq!(fs::read(&input).unwrap(), original);
 
+        let cache = scratch.join(&format!("scan-{sector}.rntfs"));
+        let recovered = scratch.join(&format!("extracted-{sector}"));
+        let result = run(&["scan", path(&input), "--scan-file", path(&cache)]);
+        assert!(
+            result.status.success(),
+            "{sector}-byte sectors: {}",
+            text(&result)
+        );
+        let result = run(&[
+            "extract",
+            path(&input),
+            "--scan-file",
+            path(&cache),
+            "--pattern",
+            "Keep.txt",
+            "--no-dirs",
+            "--output",
+            path(&recovered),
+        ]);
+        assert!(
+            result.status.success(),
+            "{sector}-byte sectors: {}",
+            text(&result)
+        );
+        assert_eq!(
+            fs::read(recovered.join("Keep.txt")).unwrap(),
+            b"external formatter oracle\n"
+        );
+
         let damaged = scratch.join(&format!("damaged-{sector}.img"));
         let repaired = scratch.join(&format!("repaired-{sector}.img"));
         fs::write(&damaged, original).unwrap();

@@ -141,7 +141,10 @@ decoded as signed.
 
 ## Final Successful Repair
 
-After fixing the encoder:
+The following records the historical workflow of an older version. The
+current command previews by default and applies repairs to a verified image.
+See the [current repair workflow](README.md#preview-or-repair-the-mft).
+
 
 ```bash
 # Restore original record 0

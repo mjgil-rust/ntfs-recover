@@ -293,30 +293,11 @@ even though lengths are logically unsigned.
 
 ### Repair Workflow
 
-```bash
-# 1. Scan the disk (if not already done)
-sudo rust-ntfs-recover scan /dev/nvme1n1p1
+Preview MFT repair against a completed source-bound scan. Supply a new
+`--output` path to publish a verified partition image. The original partition
+is opened read-only. See the [current repair workflow](README.md#preview-or-repair-the-mft)
+for the mirror, reconstruction, and backup options.
 
-# 2. Dry run to verify
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct --dry-run
-
-# 3. Apply the repair
-sudo rust-ntfs-recover repair /dev/nvme1n1p1 --reconstruct \
-    --backup /safe/mft_backup.bin
-
-# 4. Fix the mirror and journal
-sudo ntfsfix /dev/nvme1n1p1
-
-# 5. Mount read-only to verify
-sudo mount -t ntfs-3g -o ro /dev/nvme1n1p1 /mnt/recovered
-```
-
-### Restoring from Backup
-
-```bash
-# Record 0 is at byte offset 0x4000 (cluster 4 * 4096 for typical geometry)
-sudo dd if=mft_backup.bin of=/dev/nvme1n1p1 bs=1024 seek=16 conv=notrunc
-```
 
 ---
 

@@ -25,6 +25,8 @@ pub struct FileEntry {
     pub mft_record_number: u64,
     pub sequence_number: u16,
     pub parent_record_number: u64,
+    #[serde(default)]
+    pub parent_sequence: u16,
     pub filename: String,
     pub filename_namespace: u8,
     /// Resolved full path (set during tree reconstruction).
@@ -32,6 +34,12 @@ pub struct FileEntry {
     pub is_directory: bool,
     pub is_deleted: bool,
     pub file_size: u64,
+    #[serde(default)]
+    pub initialized_size: u64,
+    #[serde(default)]
+    pub data_error: Option<String>,
+    #[serde(default)]
+    pub record_offsets: Vec<u64>,
     /// NTFS timestamp (100ns since 1601-01-01).
     pub created: Option<u64>,
     pub modified: Option<u64>,

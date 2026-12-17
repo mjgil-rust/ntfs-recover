@@ -1188,10 +1188,10 @@ fn verify_exclusive_runs(volume: &mut Volume, directory: u64, edit: &LeafEdit) -
     Ok(())
 }
 
-struct TemporaryImage(PathBuf);
+pub(crate) struct TemporaryImage(pub(crate) PathBuf);
 
 impl TemporaryImage {
-    fn create(output: &Path) -> Result<(Self, File)> {
+    pub(crate) fn create(output: &Path) -> Result<(Self, File)> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let parent = output.parent().context("output has no parent directory")?;
         let mut opts = OpenOptions::new();

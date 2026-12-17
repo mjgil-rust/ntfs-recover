@@ -14,6 +14,7 @@ mod rebuilder;
 #[allow(dead_code)]
 mod repairer;
 #[allow(dead_code)]
+mod scan_cache;
 mod scanner;
 #[allow(dead_code)]
 mod types;
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use glob::Pattern;
-use log::{info, warn};
+use log::info;
 
 use extractor::{parse_size, ExtractOptions};
 use repairer::RepairOptions;
@@ -32,7 +33,7 @@ use repairer::RepairOptions;
 #[command(
     name = "rust-ntfs-recover",
     about = "NTFS data recovery tool — brute-force MFT scanning for corrupted volumes",
-    version
+    version = concat!(env!("CARGO_PKG_VERSION"), " (revision ", env!("NTFS_RECOVER_REVISION"), ")")
 )]
 struct Cli {
     #[command(subcommand)]
@@ -195,26 +196,29 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Repair the $MFT by rewriting record 0 with correct data runs from the scan.
+    /// Preview MFT repair or publish a verified new partition image.
     Repair {
-        /// Path to raw device or disk image.
+        /// NTFS partition device or image read as the source.
         #[arg(value_name = "DEVICE_OR_IMAGE")]
         device: String,
 
-        /// Show what would be written without modifying the disk.
-        #[arg(long)]
+        /// Preview the repair. This is the default.
+        #[arg(long, conflicts_with = "output")]
         dry_run: bool,
 
-        /// Path to save backup of original record 0.
+        /// Publish a verified repaired image at a new path.
         #[arg(long)]
-        backup: Option<String>,
+        output: Option<PathBuf>,
 
-        /// Also repair $MFTMirr (mirror of first 4 MFT records).
+        /// Save the original and replacement sectors in a new backup file.
+        #[arg(long, requires = "output")]
+        backup: Option<PathBuf>,
+
+        /// Include mirror record 0 in the plan if it also requires repair.
         #[arg(long)]
         fix_mirror: bool,
 
-        /// Reconstruct fragment map from all scanned records instead of
-        /// using the partial map from $MFT record 0's data runs.
+        /// Reconstruct record 0 DATA from scan evidence when both copies fail.
         #[arg(long)]
         reconstruct: bool,
     },
@@ -281,7 +285,7 @@ fn main() -> Result<()> {
 
             println!(
                 "\nScan complete: {} MFT records found. Saved to {}",
-                result.records.len(),
+                result.scan.records.len(),
                 cli.scan_file.display()
             );
         }
@@ -298,7 +302,7 @@ fn main() -> Result<()> {
                 .context("No scan file found. Run 'scan' first.")?;
 
             // Rebuild tree.
-            let tree = rebuilder::rebuild_tree(&scan, include_deleted)?;
+            let tree = rebuilder::rebuild_tree(&scan.scan, include_deleted, None)?;
 
             // Parse filters.
             let patterns = parse_patterns(&pattern)?;
@@ -317,8 +321,7 @@ fn main() -> Result<()> {
                 include_deleted,
             };
 
-            // Use a dummy path since we're just listing.
-            extractor::extract_files(std::path::Path::new("/dev/null"), &tree, scan.cluster_size, &opts)?;
+            extractor::extract_files(None, &tree, &[], scan.scan.cluster_size, &opts)?;
         }
 
         Commands::Extract {
@@ -349,7 +352,8 @@ fn main() -> Result<()> {
             };
 
             // Rebuild tree.
-            let tree = rebuilder::rebuild_tree(&scan, include_deleted)?;
+            let mut source = scan.open_source(&device_path)?;
+            let tree = rebuilder::rebuild_tree(&scan.scan, include_deleted, Some(&mut source))?;
 
             // Parse filters.
             let patterns = parse_patterns(&pattern)?;
@@ -367,117 +371,35 @@ fn main() -> Result<()> {
                 include_deleted,
             };
 
-            extractor::extract_files(&device_path, &tree, scan.cluster_size, &opts)?;
+            extractor::extract_files(
+                Some(source),
+                &tree,
+                &scan.scan.records,
+                scan.scan.cluster_size,
+                &opts,
+            )?;
         }
 
         Commands::Repair {
             device,
-            dry_run,
+            dry_run: _,
+            output,
             backup,
             fix_mirror,
             reconstruct,
         } => {
-            let device_path = PathBuf::from(&device);
-
-            // Load existing scan.
-            let mut scan = scanner::load_scan(&cli.scan_file)
-                .context("No scan file found. Run 'scan' first.")?;
-
-            info!(
-                "Loaded scan: {} records, {} MFT fragments",
-                scan.records.len(),
-                scan.mft_fragments.len()
-            );
-
-            if reconstruct {
-                let original_frags = scan.mft_fragments.clone();
-
-                // Determine the VCN boundary for record 0. The MFT's $DATA
-                // may be split across record 0 and extension records (e.g.
-                // record 15). We only reconstruct record 0's portion.
-                // end_vcn from record 0's $DATA = 1,154,035 → records 0 through 4,616,143.
-                let rpc = scan.cluster_size as u64 / scan.mft_record_size as u64;
-                let max_record = if !original_frags.is_empty() {
-                    // Use the end VCN from the original: the scanner stored
-                    // fragments covering VCN 0 through the parsed extent.
-                    // The total clusters in original_frags is a lower bound
-                    // (may be truncated by corruption). Read the actual end_vcn
-                    // from the $DATA attribute header on disk.
-                    let orig_total: u64 = original_frags.iter().map(|f| f.cluster_count).sum();
-                    info!("Original fragments cover {} clusters ({} records)", orig_total, orig_total * rpc);
-                    info!("Searching scan data for record 0's $DATA end VCN...");
-
-                    // Find record 0 in the scan data and parse its $DATA end_vcn.
-                    let end_vcn = scan.records.iter()
-                        .find(|r| r.mft_record_number == 0 && r.base_record == 0)
-                        .and_then(|r| {
-                            use crate::parser::attributes::{iterate_attributes, ATTR_DATA};
-                            let first_attr = u16::from_le_bytes([r.raw_data[0x14], r.raw_data[0x15]]);
-                            let attrs = iterate_attributes(&r.raw_data, first_attr);
-                            attrs.iter()
-                                .find(|a| a.header.attr_type == ATTR_DATA && a.header.name_length == 0 && a.header.non_resident)
-                                .and_then(|a| a.non_resident.as_ref())
-                                .map(|nr| nr.end_vcn)
-                        });
-
-                    if let Some(evcn) = end_vcn {
-                        let max_rec = (evcn + 1) * rpc - 1;
-                        info!("Record 0 $DATA end VCN = {} → reconstructing records 0-{}", evcn, max_rec);
-                        Some(max_rec)
-                    } else {
-                        warn!("Could not find record 0's $DATA end VCN, reconstructing all");
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let reconstructed = repairer::reconstruct_fragments(
-                    &scan.records,
-                    scan.cluster_size,
-                    scan.mft_record_size,
-                    max_record,
-                );
-
-                repairer::print_fragment_comparison(
-                    "Original (from record 0)",
-                    &original_frags,
-                    "Reconstructed (from scan)",
-                    &reconstructed,
-                    scan.cluster_size,
-                    scan.mft_record_size,
-                );
-
-                // Use the reconstructed map.
-                scan.mft_fragments = reconstructed;
-            }
-
-            let opts = RepairOptions {
-                dry_run,
-                backup_path: backup,
-                fix_mirror,
-                fit_record: false,
-            };
-
-            if !dry_run {
-                // Safety confirmation.
-                eprintln!(
-                    "\n⚠️  WARNING: This will overwrite MFT record 0 on {}.",
-                    device_path.display()
-                );
-                eprintln!("   The original record will be backed up first.");
-                eprintln!("   Make sure you have a full disk image backup before proceeding.");
-                eprint!("\n   Type 'yes' to continue: ");
-
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    println!("Aborted.");
-                    return Ok(());
-                }
-            }
-
-            repairer::repair_mft(&device_path, &scan, &opts)?;
+            let scan = scanner::load_scan(&cli.scan_file)
+                .context("Cannot load scan file. Run 'scan' first.")?;
+            repairer::repair_mft(
+                std::path::Path::new(&device),
+                &scan,
+                &RepairOptions {
+                    output: output.as_deref(),
+                    backup: backup.as_deref(),
+                    fix_mirror,
+                    reconstruct,
+                },
+            )?;
         }
     }
 

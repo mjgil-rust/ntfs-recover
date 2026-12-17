@@ -41,7 +41,7 @@ pub fn put32(buf: &mut [u8], pos: usize, val: u32) {
     buf[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-fn put64(buf: &mut [u8], pos: usize, val: u64) {
+pub fn put64(buf: &mut [u8], pos: usize, val: u64) {
     buf[pos..pos + 8].copy_from_slice(&val.to_le_bytes());
 }
 
@@ -516,4 +516,63 @@ pub fn add_unlisted_cluster_claim(path: &Path) {
     // claim the MFT cluster containing the root directory's FILE record.
     record(&mut disk, 8, 4, IN_USE, &[nonresident(0x80, "", 2, 1)]);
     fs::write(path, disk).unwrap();
+}
+
+#[allow(dead_code)]
+pub fn split_recovery_file(path: &Path, stale_extension: bool) {
+    let mut disk = volume_check_image(path, false, false, false);
+    let base = reference(8, 4);
+    let ext = reference(9, 2);
+    let mut list = Vec::new();
+    list.extend_from_slice(&attribute_list_entry(0x80, 0, base, 1));
+    list.extend_from_slice(&attribute_list_entry(
+        0x80,
+        1,
+        if stale_extension {
+            reference(9, 1)
+        } else {
+            ext
+        },
+        0,
+    ));
+    let mut first = nonresident(0x80, "", 10, 1);
+    for field in [40, 48, 56] {
+        put64(&mut first, field, 2 * CLUSTER as u64);
+    }
+    record(
+        &mut disk,
+        8,
+        4,
+        IN_USE,
+        &[
+            resident(0x30, "", &filename("Keep.txt")),
+            first,
+            resident(0x20, "", &list),
+        ],
+    );
+    let mut second = nonresident(0x80, "", 11, 1);
+    put64(&mut second, 16, 1);
+    put64(&mut second, 24, 1);
+    record(&mut disk, 9, 2, IN_USE, &[second]);
+    put64(&mut disk, MFT + 9 * RECORD + 32, base);
+    disk[MFT + 56 + 72 + 25] |= 2;
+    disk[10 * CLUSTER..11 * CLUSTER].fill(b'A');
+    disk[11 * CLUSTER..12 * CLUSTER].fill(b'B');
+    fs::write(path, disk).unwrap();
+}
+
+#[allow(dead_code)]
+pub fn damaged_mft_runs(path: &Path, complete: bool) -> Vec<u8> {
+    let mut disk = volume_check_image(path, false, false, false);
+    if complete {
+        // A live FILE record independently identifies the last MFT cluster.
+        record(&mut disk, 12, 1, IN_USE, &[]);
+        disk[MFT + 56 + 72 + 25] |= 1 << 4;
+        disk.copy_within(MFT..MFT + CLUSTER, 5 * CLUSTER);
+    }
+    for offset in [MFT, 5 * CLUSTER] {
+        disk[offset + 56 + 65] = 3;
+    }
+    fs::write(path, &disk).unwrap();
+    disk
 }
