@@ -60,6 +60,84 @@ fn has(report: &Value, kind: &str) -> bool {
         .any(|finding| finding["kind"] == kind)
 }
 
+fn repair_bitmap(source: &Path, output: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .arg("repair-bitmap")
+        .arg(source)
+        .arg("--output")
+        .arg(output)
+        .output()
+        .unwrap()
+}
+
+fn replay_journal(source: &Path, output: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .arg("replay-journal")
+        .arg(source)
+        .arg("--output")
+        .arg(output)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn refuses_replay_if_restart_pages_disagree() {
+    let scratch = Scratch::new();
+    let source = scratch.join("uncertain.img");
+    let output = scratch.join("fixed.img");
+    let mut original = volume_check_image(&source, false, true, false);
+    put64(&mut original, 7 * 4096 + 56, 8);
+    put16(&mut original, 7 * 4096 + 70, 2);
+    fs::write(&source, &original).unwrap();
+    let result = replay_journal(&source, &output);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("journal state is indeterminate"));
+    assert!(!output.exists());
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn repairs_proven_allocations_on_a_copy_and_preserves_other_bits() {
+    let scratch = Scratch::new();
+    let source = scratch.join("bitmap.img");
+    let output = scratch.join("fixed.img");
+    let clean = volume_check_image(&source, false, false, false);
+    let bitmap = MFT + 6 * RECORD + 56 + 24;
+    let mut damaged = clean.clone();
+    damaged[bitmap] ^= 0x80;
+    damaged[bitmap + 1] ^= 0x07;
+    fs::write(&source, &damaged).unwrap();
+
+    let result = repair_bitmap(&source, &output);
+    assert!(result.status.success(), "{result:?}");
+    let report = check(&output, 2);
+    assert!(!has(&report, "claimed_clusters_marked_free"));
+    assert!(has(&report, "unclaimed_allocated_clusters"));
+    assert_eq!(fs::read(&source).unwrap(), damaged);
+    let repaired = fs::read(&output).unwrap();
+    assert_eq!(&repaired[bitmap..bitmap + 2], &[0xff, 0x87]);
+    let start = MFT + 6 * RECORD;
+    assert_eq!(&repaired[..start], &damaged[..start]);
+    assert_eq!(&repaired[start + RECORD..], &damaged[start + RECORD..]);
+    let second = repair_bitmap(&output, &scratch.join("second.img"));
+    assert!(second.status.success(), "{second:?}");
+    assert!(!scratch.join("second.img").exists());
+}
+
+#[test]
+fn refuses_bitmap_repair_when_ownership_or_journal_is_uncertain() {
+    let scratch = Scratch::new();
+    let source = scratch.join("unverified.img");
+    let output = scratch.join("fixed.img");
+    for (pending, conflict) in [(true, false), (false, true)] {
+        let original = volume_check_image(&source, false, pending, conflict);
+        let result = repair_bitmap(&source, &output);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(!output.exists());
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+}
+
 #[test]
 fn checks_logfile_independently_of_the_volume_dirty_flag() {
     let scratch = Scratch::new();
@@ -240,6 +318,49 @@ fn compares_real_journal_checkpoints_with_ntfsrecover() {
     assert_eq!(report["allocation_comparison_complete"], false);
     let contents = manifest(&source, 8);
     assert_eq!(fs::read(&source).unwrap(), pending);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let failing_tool = scratch.join("ntfsrecover");
+        fs::write(
+            &failing_tool,
+            "#!/bin/sh\nprintf failure > \"$2\"\nexit 7\n",
+        )
+        .unwrap();
+        fs::set_permissions(&failing_tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(failing_tool.parent().unwrap().to_owned()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ),
+        )
+        .unwrap();
+        let output = scratch.join("failed.img");
+        let result = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+            .env("PATH", path)
+            .arg("replay-journal")
+            .arg(&source)
+            .arg("--output")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("ntfsrecover failed"));
+        assert!(!output.exists());
+        assert!(fs::read(&source).unwrap() == pending);
+    }
+
+    let output = scratch.join("replayed.img");
+    let result = replay_journal(&source, &output);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(check(&output, 0)["logfile"]["state"], "clean");
+    assert!(manifest(&output, 8) == contents);
+    let clean_bytes = fs::read(&output).unwrap();
+    let second = scratch.join("already-clean.img");
+    assert!(replay_journal(&output, &second).status.success());
+    assert!(!second.exists());
+    assert_eq!(fs::read(&output).unwrap(), clean_bytes);
 
     // The sample contains a pending checkpoint and historical file transactions.
     // Play each scenario on a fresh copy with the independent NTFS-3G driver tool.

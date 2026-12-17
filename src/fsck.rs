@@ -100,9 +100,13 @@ struct Claim {
 
 pub fn check(path: &Path) -> Result<Report> {
     let mut volume = Volume::open(open_source(path)?, true)?;
+    Ok(inspect(&mut volume)?.0)
+}
+
+pub(crate) fn inspect(volume: &mut Volume) -> Result<(Report, Vec<Range<u64>>)> {
     let clusters = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
-    let flags = read_volume_flags(&mut volume);
-    let logfile = fsck_log::inspect(&mut volume);
+    let flags = read_volume_flags(volume);
+    let logfile = fsck_log::inspect(volume);
     let mut report = Report {
         volume_serial: volume.boot.volume_serial,
         volume_flags: flags.as_ref().ok().copied(),
@@ -144,7 +148,7 @@ pub fn check(path: &Path) -> Result<Report> {
         report.note("mft_bitmap_unavailable", Some(0), || format!("{error:#}"));
         complete = false;
     }
-    if let Err(error) = check_mirror(&mut volume, &mut report) {
+    if let Err(error) = check_mirror(volume, &mut report) {
         report.note("mft_mirror_unavailable", Some(1), || format!("{error:#}"));
     }
 
@@ -242,10 +246,10 @@ pub fn check(path: &Path) -> Result<Report> {
         }
     })?;
 
-    check_extension_bases(&mut volume, extensions, &mut report);
+    check_extension_bases(volume, extensions, &mut report);
     log::info!("Comparing cluster claims with the volume bitmap");
     let claimed = cluster_coverage(claims, &mut report);
-    match check_bitmap(&mut volume, &claimed, complete, &mut report) {
+    match check_bitmap(volume, &claimed, complete, &mut report) {
         Ok(()) => report.allocation_comparison_complete = complete,
         Err(error) => report.note("volume_bitmap_unavailable", Some(6), || {
             format!("{error:#}")
@@ -271,7 +275,7 @@ pub fn check(path: &Path) -> Result<Report> {
                 note_invalid_parent(&mut report, &link);
             }
         }
-        match directory_index::check_with_backlinks(&mut volume, number, &expected) {
+        match directory_index::check_with_backlinks(volume, number, &expected) {
             Ok(index) => {
                 for finding in index.findings {
                     report.note(finding.kind, Some(number), || {
@@ -297,7 +301,51 @@ pub fn check(path: &Path) -> Result<Report> {
     for link in links.into_values().flatten() {
         note_invalid_parent(&mut report, &link);
     }
-    Ok(report)
+    Ok((report, claimed))
+}
+
+impl Report {
+    pub(crate) fn require_bitmap_repair_evidence(&self) -> Result<()> {
+        ensure!(self.allocation_comparison_complete && self.volume_flags == Some(0),
+            "cluster ownership is incomplete or NTFS requires journal recovery");
+        if let Some(kind) = self.finding_counts.keys().find(|kind| {
+            **kind != "claimed_clusters_marked_free" && **kind != "unclaimed_allocated_clusters"
+        }) {
+            anyhow::bail!("bitmap repair requires consistent metadata: {kind}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_missing_allocations(&self) -> bool {
+        self.finding_counts.contains_key("claimed_clusters_marked_free")
+    }
+
+    pub(crate) fn require_clean_journal(&self) -> Result<()> {
+        ensure!(matches!(self.logfile.state, LogState::Empty | LogState::Clean),
+            "NTFS journal needs recovery or could not be verified");
+        Ok(())
+    }
+
+    pub(crate) fn require_index_rebuild_evidence(&self, number: u64) -> Result<()> {
+        self.require_clean_journal()?;
+        ensure!(
+            self.allocation_comparison_complete && self.volume_flags == Some(0),
+            "directory rebuild requires complete cluster ownership and a clean volume"
+        );
+        ensure!(
+            self.finding_counts.keys().all(|kind| matches!(
+                *kind,
+                "directory_index_unavailable"
+                    | "missing index entry"
+                    | "duplicate index entry"
+                    | "invalid index reference"
+                    | "stale reference"
+                    | "index target has no matching name"
+            )) && self.findings.iter().all(|finding| finding.record == Some(number)),
+            "additional filesystem findings prevent a verified directory rebuild"
+        );
+        Ok(())
+    }
 }
 
 fn note_invalid_parent(report: &mut Report, link: &Link) {
@@ -646,7 +694,7 @@ fn low_bits(count: usize) -> u8 {
     ((1u16 << count) - 1) as u8
 }
 
-fn set_bits(bytes: &mut [u8], start: usize, end: usize) {
+pub(crate) fn set_bits(bytes: &mut [u8], start: usize, end: usize) {
     let first = start / 8;
     let last = (end - 1) / 8;
     let low = !low_bits(start % 8);

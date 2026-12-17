@@ -95,6 +95,20 @@ command opens the source read-only. It does not replay the NTFS journal or
 repair metadata. Directory indexes that need attribute-list support are
 reported as incomplete.
 
+### Repair a partition image
+
+```sh
+rust-ntfs-recover repair-bitmap partition.img --output bitmap-fixed.img
+rust-ntfs-recover rebuild-index partition.img --record 5 --output index-fixed.img
+rust-ntfs-recover replay-journal partition.img --output replayed.img
+```
+
+`repair-bitmap` marks clusters allocated when verified metadata proves their ownership. It leaves unclaimed allocations reserved. Omit `--output` to preview. The repair requires a clean journal and consistent MFT, directory indexes, and cluster ownership.
+
+`rebuild-index` reconstructs a resident index or the allocated leaves directly beneath an intact root from live MFT file names. It uses the volume's `$UpCase` table to order the keys. The keys must fit the existing space, and the root separator keys of an allocated index must match live MFT names.
+
+`replay-journal` uses `ntfsrecover` from NTFS-3G to sync a pending journal on a copy. Install `ntfsrecover` on `PATH`. The command publishes the copy after `fsck` passes. A clean journal requires no output image.
+
 ### Check and repair a directory index
 
 `check` reads the selected directory's NTFS `$I30` index and compares it with
@@ -308,8 +322,8 @@ all its declared bytes. An incomplete extraction returns a nonzero status.
 
 - Does not decompress NTFS-compressed files (LZNT1)
 - Does not decrypt EFS-encrypted files
-- Does not parse `$INDEX_ROOT` / `$INDEX_ALLOCATION` B-trees (rebuilds directories from parent references instead)
-- No `$LogFile` journal replay or USN journal analysis
+- Directory rebuilding requires a resident index or verified root separators and the existing allocated leaves
+- `$LogFile` replay on partition images uses NTFS-3G, and USN journal analysis is unavailable
 
 ## Dependencies
 

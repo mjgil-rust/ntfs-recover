@@ -38,6 +38,25 @@ fn format_image(image: &Path, sector_size: &str) {
     assert!(result.status.success(), "{}", text(&result));
 }
 
+fn first_stream_cluster(image: &Path, record: &str) -> usize {
+    let result = Command::new("ntfscluster")
+        .args(["-I", record, path(image)])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+    let mapping = String::from_utf8(result.stdout).unwrap();
+    mapping
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "0" {
+                return None;
+            }
+            fields.next()?.parse::<usize>().ok()
+        })
+        .expect("ntfscluster's first nonresident mapping")
+}
+
 #[test]
 fn healthy_resident_and_allocated_indexes_are_read_only() {
     let scratch = Scratch::new();
@@ -279,7 +298,7 @@ fn existing_scan_list_and_extract_keep_working_on_an_image() {
 }
 
 #[test]
-#[ignore = "requires mkntfs, ntfscp, ntfscat, and ntfsls"]
+#[ignore = "requires mkntfs, ntfscp, ntfscluster, ntfscat, and ntfsls"]
 fn checks_independently_formatted_ntfs_images() {
     let scratch = Scratch::new();
     let input = scratch.join("formatted.img");
@@ -313,6 +332,29 @@ fn checks_independently_formatted_ntfs_images() {
         assert_eq!(report["allocation_comparison_complete"], true);
         assert_eq!(report["directories_checked"], 2);
         assert_eq!(fs::read(&input).unwrap(), original);
+
+        let cluster = first_stream_cluster(&input, "6");
+        let bitmap_damage = scratch.join(&format!("bitmap-damaged-{sector}.img"));
+        let bitmap_fixed = scratch.join(&format!("bitmap-fixed-{sector}.img"));
+        let mut corrupted = original.clone();
+        assert_ne!(corrupted[cluster * 4096] & 1, 0);
+        corrupted[cluster * 4096] &= !1;
+        fs::write(&bitmap_damage, &corrupted).unwrap();
+        let result = run(&[
+            "repair-bitmap",
+            path(&bitmap_damage),
+            "--output",
+            path(&bitmap_fixed),
+        ]);
+        assert!(result.status.success(), "{}", text(&result));
+        assert!(
+            fs::read(&bitmap_fixed).unwrap() == original,
+            "unexpected $Bitmap repair bytes"
+        );
+        assert!(
+            fs::read(&bitmap_damage).unwrap() == corrupted,
+            "source image changed"
+        );
 
         let cache = scratch.join(&format!("scan-{sector}.rntfs"));
         let recovered = scratch.join(&format!("extracted-{sector}"));
@@ -376,8 +418,59 @@ fn checks_independently_formatted_ntfs_images() {
 }
 
 #[test]
+#[ignore = "requires mkntfs, ntfscluster, and ntfsls"]
+fn rebuilds_a_resident_index_without_changing_other_records() {
+    let scratch = Scratch::new();
+    let source = scratch.join("original.img");
+    let damaged = scratch.join("damaged.img");
+    let output = scratch.join("rebuilt.img");
+    format_image(&source, "512");
+    let mut image = fs::read(&source).unwrap();
+    let record = first_stream_cluster(&source, "0") * 4096 + 11 * RECORD;
+    let name: Vec<_> = "$ObjId".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let byte = image[record..record + RECORD]
+        .windows(name.len())
+        .position(|bytes| bytes == name)
+        .expect("mkntfs resident $Extend index entry");
+    assert!(byte % 512 < 510);
+    image[record + byte] = b'X';
+    fs::write(&damaged, &image).unwrap();
+    let check = run(&["check", path(&damaged), "--record", "11"]);
+    assert_eq!(check.status.code(), Some(2), "{}", text(&check));
+    let repair = run(&[
+        "rebuild-index",
+        path(&damaged),
+        "--record",
+        "11",
+        "--output",
+        path(&output),
+    ]);
+    assert!(repair.status.success(), "{}", text(&repair));
+
+    let rebuilt = fs::read(&output).unwrap();
+    assert!(rebuilt[..record] == image[..record]);
+    assert!(rebuilt[record + RECORD..] == image[record + RECORD..]);
+    assert!(fs::read(&damaged).unwrap() == image);
+    for path in [&source, &output] {
+        let entries = Command::new("ntfsls")
+            .args(["-a", "-s", "-p", "/$Extend"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(entries.status.success(), "{}", text(&entries));
+        let listing = String::from_utf8(entries.stdout).unwrap();
+        let mut names: Vec<_> = listing
+            .lines()
+            .filter(|name| *name != "." && *name != "..")
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["$ObjId", "$Quota", "$Reparse"]);
+    }
+}
+
+#[test]
 #[ignore = "requires mkntfs, ntfscp, ntfscat, and ntfsls"]
-fn checks_multiblock_directories_and_refuses_to_patch_an_unreadable_leaf() {
+fn rebuilds_multiblock_directories_with_unreadable_leaves() {
     fn ntfs_tool(program: &str, args: &[&str]) -> Vec<u8> {
         let result = Command::new(program)
             .env("LC_ALL", "C.UTF-8")
@@ -455,16 +548,24 @@ fn checks_multiblock_directories_and_refuses_to_patch_an_unreadable_leaf() {
         assert!(!output.exists());
         assert_eq!(fs::read(&damaged).unwrap(), corrupted);
 
-        let listed = String::from_utf8(ntfs_tool("ntfsls", &[path(&input)])).unwrap();
-        let mut listed: Vec<_> = listed.lines().collect();
-        listed.sort_unstable();
-        assert_eq!(listed, names);
-        for name in &names {
-            assert_eq!(
-                ntfs_tool("ntfscat", &[path(&input), &format!("/{name}")]),
-                format!("contents for {name}\n").as_bytes()
-            );
+        let result = run(&["rebuild-index", path(&damaged), "--output", path(&output)]);
+        assert!(result.status.success(), "{}", text(&result));
+        let result = run(&["fsck", "--check", path(&output)]);
+        assert!(result.status.success(), "{}", text(&result));
+        for image in [&input, &output] {
+            let listed = String::from_utf8(ntfs_tool("ntfsls", &[path(image)])).unwrap();
+            let mut listed: Vec<_> = listed.lines().collect();
+            listed.sort_unstable();
+            assert_eq!(listed, names);
+            for name in &names {
+                assert_eq!(
+                    ntfs_tool("ntfscat", &[path(image), &format!("/{name}")]),
+                    format!("contents for {name}\n").as_bytes()
+                );
+            }
         }
+        fs::remove_file(&output).unwrap();
+        assert_eq!(fs::read(&damaged).unwrap(), corrupted);
         assert_eq!(fs::read(&input).unwrap(), original);
     }
 }

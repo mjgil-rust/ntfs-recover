@@ -23,6 +23,11 @@ const INDEX_ALLOCATION: u32 = 0xa0;
 const INDEX_NAME: &str = "$I30";
 const BITMAP_LIMIT: u64 = 16 * 1024 * 1024;
 
+mod rebuild;
+pub(crate) use rebuild::rebuild_copy;
+#[cfg(test)]
+pub(crate) use rebuild::leaf_ranges;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Name {
     parent: u64,
@@ -772,12 +777,23 @@ pub(crate) fn collect_file_names(
     parent: Option<u64>,
     mut visit: impl FnMut(Link),
 ) -> Result<()> {
+    collect_file_name_keys(volume, child, record, parent, |link, _| visit(link))
+}
+
+fn collect_file_name_keys(
+    volume: &mut Volume,
+    child: u64,
+    record: &Record,
+    parent: Option<u64>,
+    mut visit: impl FnMut(Link, &[u8]),
+) -> Result<()> {
     for attr in record
         .attrs
         .iter()
         .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME)
     {
-        let name = Name::parse(record.resident(attr)?)?;
+        let key = record.resident(attr)?;
+        let name = Name::parse(key)?;
         if parent.is_some_and(|parent| name.parent != parent)
             || (child == name.parent & RECORD_MASK && name.utf16 == [u16::from(b'.')])
         {
@@ -804,7 +820,8 @@ pub(crate) fn collect_file_names(
             );
             base_reference
         };
-        visit(Link { reference, name });
+        let size = 66 + name.utf16.len() * 2;
+        visit(Link { reference, name }, &key[..size]);
     }
     Ok(())
 }

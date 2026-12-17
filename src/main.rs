@@ -1,9 +1,12 @@
+mod allocation_repair;
 mod check_volume;
 mod directory_index;
 #[allow(dead_code)]
 mod extractor;
 mod fsck;
 mod fsck_log;
+mod image_repair;
+mod journal_repair;
 mod link_repair;
 #[cfg(target_os = "macos")]
 mod macos_disk;
@@ -74,6 +77,24 @@ enum Commands {
         json: bool,
     },
 
+    /// Mark clusters with verified owners allocated in a new image.
+    RepairBitmap {
+        /// NTFS partition image.
+        source: PathBuf,
+        /// Write a verified new image. Omit to preview.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Replay a pending journal on a new image using NTFS-3G's ntfsrecover.
+    ReplayJournal {
+        /// NTFS partition image.
+        source: PathBuf,
+        /// Write a verified new image.
+        #[arg(long)]
+        output: PathBuf,
+    },
+
     /// Check an NTFS directory index without writing to the volume.
     Check {
         /// NTFS partition image or macOS partition device.
@@ -99,6 +120,18 @@ enum Commands {
         /// Write a verified new image. Omit to preview.
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+
+    /// Rebuild a directory's leaf entries from verified MFT names on an image copy.
+    RebuildIndex {
+        /// NTFS partition image.
+        source: PathBuf,
+        /// MFT directory record number (5 is the root directory).
+        #[arg(long, default_value_t = 5)]
+        record: u64,
+        /// Write a verified new image.
+        #[arg(long)]
+        output: PathBuf,
     },
 
     /// Preview or remove one stale directory link to a reserved MFT record.
@@ -252,6 +285,14 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::RepairBitmap { source, output } => {
+            allocation_repair::repair(&source, output.as_deref())?;
+        }
+
+        Commands::ReplayJournal { source, output } => {
+            journal_repair::replay(&source, &output)?;
+        }
+
         Commands::Check { source, record, forward_only, json } => {
             let report = directory_index::check(&source, record, forward_only)?;
             report.print(json)?;
@@ -262,6 +303,10 @@ fn main() -> Result<()> {
 
         Commands::RepairIndex { source, record, output } => {
             directory_index::repair_copy(&source, record, output.as_deref())?;
+        }
+
+        Commands::RebuildIndex { source, record, output } => {
+            directory_index::rebuild_copy(&source, record, &output)?;
         }
 
         Commands::RepairLink { source, record, name, reference, backup } => {
