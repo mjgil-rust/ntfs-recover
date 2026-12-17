@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -17,8 +18,14 @@ fn main() {
     refs.extend(git(&["symbolic-ref", "-q", "HEAD"]));
     for reference in refs {
         if let Some(path) = git(&["rev-parse", "--git-path", &reference]) {
-            if std::path::Path::new(&path).exists() {
-                println!("cargo:rerun-if-changed={path}");
+            let path = Path::new(&path);
+            // A commit can create a loose branch ref after its previous value
+            // was packed. In that case Cargo must watch the parent directory.
+            if reference == "packed-refs" && !path.exists() {
+                continue;
+            }
+            if let Some(existing) = path.ancestors().find(|candidate| candidate.exists()) {
+                println!("cargo:rerun-if-changed={}", existing.display());
             }
         }
     }
