@@ -339,6 +339,8 @@ cargo run --release -- list /tmp/ntfs_test.img
 sudo cargo run --release -- extract /tmp/ntfs_test.img -o /tmp/ntfs_recovered
 ```
 
+The [MFT runlist verification](verify/README.md) uses Dafny to prove the layout model and compare generated cases with Rust.
+
 ## License
 
 See repository for license details.

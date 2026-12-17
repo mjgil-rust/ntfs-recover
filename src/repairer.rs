@@ -412,8 +412,7 @@ fn reconstruct(
         .iter()
         .map(|(&vcn, &(lcn, _))| (vcn, lcn))
         .collect();
-    let runs =
-        encode_verified_layout(layout.into_iter(), request.last_vcn, boot.mft_start_cluster)?;
+    let runs = encode_verified_layout(layout, request.last_vcn, boot.mft_start_cluster, clusters)?;
     let mut raw = vec![0; rs as usize];
     for (_, record) in evidence.into_values() {
         read_source_at(
@@ -436,7 +435,12 @@ fn encode_verified_layout(
     layout: impl IntoIterator<Item = (u64, u64)>,
     last_vcn: u64,
     start_lcn: u64,
+    volume_clusters: u64,
 ) -> Result<Vec<DataRun>> {
+    ensure!(
+        last_vcn < volume_clusters && volume_clusters <= i64::MAX as u64,
+        "reconstructed MFT extent exceeds supported volume bounds"
+    );
     let mut seen = HashSet::new();
     let mut runs: Vec<DataRun> = Vec::new();
     for (expected, (vcn, lcn)) in layout.into_iter().enumerate() {
@@ -449,7 +453,11 @@ fn encode_verified_layout(
             "reconstructed MFT start disagrees with the boot sector"
         );
         ensure!(
-            lcn != 0 && seen.insert(lcn),
+            lcn != 0 && lcn < volume_clusters,
+            "reconstructed MFT mapping is outside the usable volume clusters"
+        );
+        ensure!(
+            seen.insert(lcn),
             "reconstructed MFT reuses a physical cluster"
         );
         if let Some(last) = runs
@@ -496,19 +504,83 @@ mod tests {
 
     #[test]
     fn a_gap_or_competing_physical_cluster_cannot_be_encoded() {
-        assert!(encode_verified_layout([(0, 9), (2, 10)], 2, 9).is_err());
-        assert!(encode_verified_layout([(0, 9), (1, 9)], 1, 9).is_err());
-        assert!(encode_verified_layout([(0, 17), (1, 18)], 1, 9).is_err());
+        assert!(encode_verified_layout([(0, 9), (2, 10)], 2, 9, 20).is_err());
+        assert!(encode_verified_layout([(0, 9), (1, 9)], 1, 9, 20).is_err());
+        assert!(encode_verified_layout([(0, 17), (1, 18)], 1, 9, 20).is_err());
+    }
+
+    #[test]
+    fn rejects_an_extent_with_an_unrepresentable_end() {
+        assert!(encode_verified_layout([], u64::MAX, 9, 20).is_err());
+        assert!(encode_verified_layout([(0, 9)], 0, 9, i64::MAX as u64 + 1).is_err());
+        assert!(encode_verified_layout([(0, 9), (1, 20)], 1, 9, 20).is_err());
     }
 
     #[test]
     fn preserves_short_and_nonadjacent_physical_runs() {
-        let runs = encode_verified_layout([(0, 9), (1, 12), (2, 13)], 2, 9).unwrap();
+        let runs = encode_verified_layout([(0, 9), (1, 12), (2, 13)], 2, 9, 20).unwrap();
         assert_eq!(
             runs.iter()
                 .map(|r| (r.cluster_offset, r.cluster_count))
                 .collect::<Vec<_>>(),
             [(9, 1), (12, 2)]
         );
+    }
+
+    #[test]
+    #[ignore = "run verify/check.sh to generate cases with Dafny and Python"]
+    fn dafny_runlist_agrees_with_rust() {
+        fn number(fields: &mut std::str::SplitWhitespace<'_>) -> u64 {
+            fields.next().unwrap().parse().unwrap()
+        }
+
+        fn describe_runs(runs: &[DataRun]) -> Vec<(u64, u64, bool)> {
+            runs.iter()
+                .map(|run| (run.cluster_offset, run.cluster_count, run.is_sparse))
+                .collect()
+        }
+
+        let path = std::env::var_os("NTFS_DAFNY_CASES").expect("run verify/check.sh");
+        let corpus = fs::read_to_string(path).expect("read Dafny test cases");
+        let mut accepted = 0;
+        let mut rejected = 0;
+
+        for case in corpus
+            .lines()
+            .filter_map(|line| line.strip_prefix("MFT-LAYOUT "))
+        {
+            let mut fields = case.split_whitespace();
+            let last_vcn = number(&mut fields);
+            let start_lcn = number(&mut fields);
+            let volume_clusters = number(&mut fields);
+            let layout: Vec<_> = (0..number(&mut fields))
+                .map(|_| (number(&mut fields), number(&mut fields)))
+                .collect();
+            let actual = encode_verified_layout(layout, last_vcn, start_lcn, volume_clusters);
+
+            match fields.next() {
+                Some("rejected") => {
+                    rejected += 1;
+                    assert!(actual.is_err(), "Rust accepted rejected layout {case}");
+                }
+                Some("accepted") => {
+                    accepted += 1;
+                    let expected: Vec<_> = (0..number(&mut fields))
+                        .map(|_| (number(&mut fields), number(&mut fields), false))
+                        .collect();
+                    let runs = actual.unwrap_or_else(|err| panic!("Rust rejected {case}: {err}"));
+                    assert_eq!(describe_runs(&runs), expected, "layout {case}");
+                    let decoded = decode_data_runs_strict(&encode_data_runs(&runs))
+                        .unwrap_or_else(|err| panic!("invalid encoded runlist for {case}: {err}"));
+                    assert_eq!(describe_runs(&decoded), expected, "encoded layout {case}");
+                }
+                _ => panic!("invalid Dafny test case {case}"),
+            }
+            assert!(fields.next().is_none(), "trailing fields in {case}");
+        }
+
+        assert!(accepted > 0 && rejected > 0);
+        assert_eq!(accepted + rejected, 361);
+        println!("Compared {accepted} accepted and {rejected} rejected layouts");
     }
 }
