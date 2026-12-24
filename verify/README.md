@@ -13,3 +13,5 @@ The proof covers the layout stage of MFT reconstruction. The model accepts exact
 `MetadataRepair.dfy` proves that setting verified allocation bits preserves existing allocations and changes only claimed bits. It proves that directory separators and the computed leaf ranges cover each key exactly once. It also proves the journal replay decision for each journal state and volume flag combination. Rust is checked against all bitmap byte pairs and generated index and journal cases.
 
 The proofs apply to the Dafny models. The Rust agreement tests exercise the selected calculations, and the image tests cover parsing, evidence validation, writes, and NTFS-3G journal replay.
+
+`MetadataRepair.dfy` also proves repair-plan safety, allocation precision, provenance recording, and idempotent replay.

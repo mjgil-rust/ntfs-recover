@@ -195,4 +195,50 @@ module MetadataRepair {
       }
     }
   }
+
+  // Repair plans only set allocation bits that were zero. Provenance records
+  // the original bitmap and the applied claim set so replay can be audited.
+  datatype RepairPlan = RepairPlan(original: bv8, claimed: bv8)
+
+  predicate PlanSafe(plan: RepairPlan) {
+    plan.claimed & plan.original == 0
+  }
+
+  function ApplyPlan(plan: RepairPlan): bv8 {
+    plan.original | plan.claimed
+  }
+
+  lemma PlanPreservesExisting(plan: RepairPlan)
+    ensures ApplyPlan(plan) & plan.original == plan.original
+    ensures ApplyPlan(plan) & !plan.claimed == plan.original & !plan.claimed
+    ensures ApplyPlan(plan) & !plan.original == plan.claimed & !plan.original
+  {
+  }
+
+  lemma PlanIsIdempotent(plan: RepairPlan)
+    ensures ApplyPlan(plan) | plan.claimed == ApplyPlan(plan)
+  {
+  }
+
+  lemma SafePlanChangesOnlyClaimedBits(plan: RepairPlan)
+    requires PlanSafe(plan)
+    ensures (ApplyPlan(plan) & !plan.original) == plan.claimed
+  {
+  }
+
+  datatype Provenance = Provenance(original: bv8, applied: bv8, source: nat)
+
+  function RecordPlan(plan: RepairPlan, source: nat): Provenance {
+    Provenance(plan.original, ApplyPlan(plan), source)
+  }
+
+  predicate ProvenanceMatches(plan: RepairPlan, proof: Provenance) {
+    proof.original == plan.original && proof.applied == ApplyPlan(plan)
+  }
+
+  lemma ProvenanceRecordsExactChange(plan: RepairPlan, source: nat)
+    ensures ProvenanceMatches(plan, RecordPlan(plan, source))
+    ensures (RecordPlan(plan, source).applied & !plan.original) == (plan.claimed & !plan.original)
+  {
+  }
 }
