@@ -131,10 +131,11 @@ pub(crate) fn allocate_byte(old: u8, claimed: u8) -> (u8, u32) {
     (old | claimed, (claimed & !old).count_ones())
 }
 
-/// Plan allocation-bitmap edits without writing (used by repair-all).
-pub(crate) fn plan_bitmap_repair(
+/// Plan both marking proven allocations and optionally clearing unclaimed ranges.
+pub(crate) fn plan_bitmap_update(
     volume: &mut Volume,
     claims: &[Range<u64>],
+    clear: &[Range<u64>],
 ) -> Result<(u64, Vec<(u64, Vec<u8>, Vec<u8>)>)> {
     let record = volume.file_record(BITMAP_RECORD)?;
     let attr = record
@@ -163,6 +164,22 @@ pub(crate) fn plan_bitmap_repair(
         let (new, added) = allocate_byte(*old, *claimed);
         *old = new;
         changed += u64::from(added);
+    }
+    for range in clear {
+        let start = usize::try_from(range.start).context("cluster range overflow")?;
+        let end = usize::try_from(range.end).context("cluster range overflow")?;
+        ensure!(
+            end <= updated.len() * 8,
+            "unclaimed range outside $Bitmap length"
+        );
+        for cluster in start..end {
+            let byte = cluster / 8;
+            let mask = 1u8 << (cluster % 8);
+            if updated[byte] & mask != 0 {
+                updated[byte] &= !mask;
+                changed += 1;
+            }
+        }
     }
     let edits = if changed == 0 {
         Vec::new()

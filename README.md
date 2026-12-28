@@ -112,6 +112,12 @@ rust-ntfs-recover restore-repair /dev/rdiskNsM --backup repair-backup.json
 # Explicit permanent in-place mode without a backup file
 rust-ntfs-recover repair-all /dev/rdiskNsM --execute --no-backup --yes-no-backup \
     --allow-unverified-log
+
+# Resolve cross-linked clusters by keeping the earlier claim and turning the
+# later claim's overlapping ranges into sparse holes; optionally release
+# allocated clusters with no metadata owner.
+rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
+    --cross-link-policy keep-first --release-unclaimed
 ```
 
 `repair-all` plans and executes safe metadata phases in order:
@@ -122,11 +128,13 @@ rust-ntfs-recover repair-all /dev/rdiskNsM --execute --no-backup --yes-no-backup
 - directory index rebuilds (stale/missing/duplicate/name-mismatch entries) for all affected directories, using one MFT name scan
 - MFT allocation bitmap updates for live records marked free and empty/unused slots marked allocated
 - dirty/chkdsk volume flag clearing (with `--allow-unverified-log` when `$LogFile` is 0xff)
-- cluster bitmap repairs marking proven ownership allocated
+- cluster bitmap repairs marking proven ownership allocated; unclaimed allocated
+  clusters are cleared only with explicit `--release-unclaimed`
+- cross-linked clusters with `--cross-link-policy keep-first` (the earlier claim
+  keeps the clusters; overlapping ranges in the later claim become sparse)
 
-Unsupported findings (cross-linked clusters, directory index extents in attribute
-lists, unclaimed allocations, and other unrepairable metadata) are listed as
-blocked; execute refuses to proceed unless `--allow-partial` is supplied. A
+Unsupported findings (directory index extents in attribute lists, `quarantine-copy`
+cross-link policy, and other unrepairable metadata) are listed as blocked; execute refuses to proceed unless `--allow-partial` is supplied. A
 repaired image is published only after a full `fsck --check` passes. In-place
 device execution requires an unmounted macOS partition claimed through Disk
 Arbitration; `--no-backup` requires explicit `--yes-no-backup` confirmation.

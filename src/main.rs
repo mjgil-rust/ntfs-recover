@@ -187,7 +187,10 @@ enum Commands {
         /// Apply planned edits even when some findings remain blocked.
         #[arg(long)]
         allow_partial: bool,
-        /// Cross-link policy: report (default), keep-first, quarantine-copy.
+        /// Clear $Bitmap bits for allocated clusters with no metadata owner.
+        #[arg(long)]
+        release_unclaimed: bool,
+        /// Cross-link policy: report (default) or keep-first (sparsify later claim).
         #[arg(long, default_value = "report")]
         cross_link_policy: String,
         /// Bound the number of directory records planned in this run.
@@ -394,6 +397,7 @@ fn main() -> Result<()> {
             yes_no_backup,
             allow_unverified_log,
             allow_partial,
+            release_unclaimed,
             cross_link_policy,
             max_records,
             max_edits,
@@ -409,6 +413,7 @@ fn main() -> Result<()> {
                     yes_no_backup,
                     allow_unverified_log,
                     allow_partial,
+                    release_unclaimed,
                     cross_link_policy,
                     max_records,
                     max_edits,

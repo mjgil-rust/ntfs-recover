@@ -20,6 +20,7 @@ use crate::fsck_log::LogState;
 use crate::image_repair;
 use crate::parser::attribute_list::parse_attribute_list_strict;
 use crate::parser::attributes::{ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME};
+use crate::parser::data_runs::{decode_data_runs_strict, encode_data_runs, DataRun};
 use crate::repair_plan::{split_ranges, SectorEdit};
 
 const VOLUME_INFORMATION: u32 = 0x70;
@@ -47,6 +48,7 @@ pub(crate) struct Options {
     pub yes_no_backup: bool,
     pub allow_unverified_log: bool,
     pub allow_partial: bool,
+    pub release_unclaimed: bool,
     pub cross_link_policy: String,
     pub max_records: Option<usize>,
     pub max_edits: Option<usize>,
@@ -153,7 +155,8 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
         plan_directory_indexes(&mut volume, &report, opts, &mut plan)?;
         plan_mft_allocation(&mut volume, &report, opts, &mut plan)?;
         plan_dirty_flag(&mut volume, &report, &mut plan)?;
-        plan_cluster_bitmap(&mut volume, &report, &claims, &mut plan)?;
+        plan_cluster_bitmap(&mut volume, &report, &claims, opts, &mut plan)?;
+        plan_cross_links(&mut volume, &report, opts, &mut plan)?;
         plan_unhandled(&report, opts, &mut plan);
         validate_edits(&mut plan.edits)?;
         plan_mirror_sync(source, &mut plan)?;
@@ -635,12 +638,16 @@ fn plan_cluster_bitmap(
     volume: &mut Volume,
     report: &Report,
     claims: &[std::ops::Range<u64>],
+    opts: &Options,
     plan: &mut Plan,
 ) -> Result<()> {
-    if !report
+    let has_missing = report
         .finding_counts
-        .contains_key("claimed_clusters_marked_free")
-    {
+        .contains_key("claimed_clusters_marked_free");
+    let has_unclaimed = report
+        .finding_counts
+        .contains_key("unclaimed_allocated_clusters");
+    if !has_missing && !has_unclaimed {
         return Ok(());
     }
     for blocker in [
@@ -658,20 +665,274 @@ fn plan_cluster_bitmap(
             return Ok(());
         }
     }
-    let (changed, edits) = allocation_repair::plan_bitmap_repair(volume, claims)?;
+    let mut clear = Vec::new();
+    if has_unclaimed {
+        if opts.release_unclaimed {
+            for finding in &report.all_findings {
+                if finding.kind == "unclaimed_allocated_clusters" {
+                    if let Some(range) = parse_cluster_range(&finding.detail) {
+                        clear.push(range);
+                    } else {
+                        plan.block(
+                            "unclaimed_allocated_clusters",
+                            None,
+                            format!("unrecognized cluster range: {}", finding.detail),
+                        );
+                    }
+                }
+            }
+        } else {
+            plan.block(
+                "unclaimed_allocated_clusters",
+                None,
+                format!(
+                    "{} allocated cluster(s) have no metadata owner; pass --release-unclaimed to clear them",
+                    report.finding_counts["unclaimed_allocated_clusters"]
+                ),
+            );
+        }
+    }
+    let (changed, edits) = allocation_repair::plan_bitmap_update(
+        volume,
+        if has_missing { claims } else { &[] },
+        &clear,
+    )?;
     if changed == 0 {
         return Ok(());
     }
+    let detail = if has_missing && !clear.is_empty() {
+        format!(
+            "mark proven allocations and clear {} unclaimed cluster(s)",
+            clear.len()
+        )
+    } else if !clear.is_empty() {
+        format!("clear {} unclaimed cluster range(s)", clear.len())
+    } else {
+        format!("mark {changed} verified cluster(s) allocated")
+    };
     for (offset, original, replacement) in edits {
         plan.add_edit(SectorEdit::new(
             offset,
             original,
             replacement,
             "cluster-bitmap",
-            format!("mark {changed} verified clusters allocated"),
+            detail.clone(),
         ));
     }
     Ok(())
+}
+
+fn parse_cluster_range(detail: &str) -> Option<std::ops::Range<u64>> {
+    let rest = detail.strip_prefix("clusters ")?;
+    let range = rest.split_once(' ').map(|(range, _)| range).unwrap_or(rest);
+    let (start, end) = range.split_once("..")?;
+    Some(start.parse().ok()?..end.parse().ok()?)
+}
+
+fn plan_cross_links(
+    volume: &mut Volume,
+    report: &Report,
+    opts: &Options,
+    plan: &mut Plan,
+) -> Result<()> {
+    let count = *report
+        .finding_counts
+        .get("cross_linked_clusters")
+        .unwrap_or(&0);
+    if count == 0 {
+        return Ok(());
+    }
+    if opts.cross_link_policy == "report" {
+        plan.block(
+            "cross_linked_clusters",
+            None,
+            format!("{count} cross-linked cluster finding(s); use an explicit cross-link policy"),
+        );
+        return Ok(());
+    }
+    if opts.cross_link_policy == "quarantine-copy" {
+        plan.block(
+            "cross_link_policy_not_implemented",
+            None,
+            format!(
+                "{count} cross-linked cluster finding(s): quarantine-copy is not implemented; use keep-first or report"
+            ),
+        );
+        return Ok(());
+    }
+
+    // keep-first: the earlier claim keeps the clusters; the later claim's
+    // overlapping ranges become sparse holes.
+    let mut edits_by_record: BTreeMap<u64, BTreeMap<u16, Vec<std::ops::Range<u64>>>> =
+        BTreeMap::new();
+    for finding in &report.all_findings {
+        if finding.kind != "cross_linked_clusters" {
+            continue;
+        }
+        let Some((start, end, claim_record, claim_attr)) = parse_cross_link_detail(&finding.detail)
+        else {
+            plan.block(
+                "cross_linked_clusters",
+                finding.record,
+                format!("unrecognized cross-link detail: {}", finding.detail),
+            );
+            continue;
+        };
+        edits_by_record
+            .entry(claim_record)
+            .or_default()
+            .entry(claim_attr)
+            .or_default()
+            .push(start..end);
+    }
+    for (record_number, attrs) in edits_by_record {
+        let record = match volume.file_record(record_number) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(record_number),
+                    format!("claiming record unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        let original = volume.raw_record(record_number)?;
+        let mut decoded = record.bytes.clone();
+        for (attr_id, mut ranges) in attrs {
+            let mut matching: Vec<_> = record
+                .attrs
+                .iter()
+                .filter(|attr| attr.header.attribute_id == attr_id && attr.header.non_resident)
+                .collect();
+            if matching.len() != 1 {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(record_number),
+                    format!("attribute ID {attr_id} is missing or ambiguous"),
+                );
+                continue;
+            }
+            let attr = matching.pop().unwrap();
+            let desc = attr.non_resident.as_ref().unwrap();
+            let run_start = attr.header.record_offset + usize::from(desc.data_runs_offset);
+            let capacity = attr.header.length as usize - usize::from(desc.data_runs_offset);
+            let Some(run_bytes) = attr.data_run_bytes(&record.bytes) else {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(record_number),
+                    format!("attribute ID {attr_id} has no run list"),
+                );
+                continue;
+            };
+            let runs = match decode_data_runs_strict(run_bytes) {
+                Ok(runs) => runs,
+                Err(error) => {
+                    plan.block(
+                        "cross_linked_clusters",
+                        Some(record_number),
+                        format!("attribute ID {attr_id} run list invalid: {error:#}"),
+                    );
+                    continue;
+                }
+            };
+            ranges.sort_unstable_by_key(|range| range.start);
+            let mut new_runs = Vec::new();
+            for run in runs {
+                if run.is_sparse {
+                    push_run(&mut new_runs, run);
+                    continue;
+                }
+                let mut cursor = run.cluster_offset;
+                let run_end = run.cluster_offset + run.cluster_count;
+                for overlap in &ranges {
+                    if overlap.end <= cursor || overlap.start >= run_end {
+                        continue;
+                    }
+                    let start = overlap.start.max(cursor);
+                    let end = overlap.end.min(run_end);
+                    if cursor < start {
+                        push_run(
+                            &mut new_runs,
+                            DataRun {
+                                cluster_offset: cursor,
+                                cluster_count: start - cursor,
+                                is_sparse: false,
+                            },
+                        );
+                    }
+                    push_run(
+                        &mut new_runs,
+                        DataRun {
+                            cluster_offset: 0,
+                            cluster_count: end - start,
+                            is_sparse: true,
+                        },
+                    );
+                    cursor = end;
+                }
+                if cursor < run_end {
+                    push_run(
+                        &mut new_runs,
+                        DataRun {
+                            cluster_offset: cursor,
+                            cluster_count: run_end - cursor,
+                            is_sparse: false,
+                        },
+                    );
+                }
+            }
+            let encoded = encode_data_runs(&new_runs);
+            if encoded.len() > capacity {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(record_number),
+                    format!(
+                        "attribute ID {attr_id} run list does not fit after sparsifying overlaps"
+                    ),
+                );
+                continue;
+            }
+            decoded[run_start..run_start + capacity].fill(0);
+            decoded[run_start..run_start + encoded.len()].copy_from_slice(&encoded);
+        }
+        protect_record(&mut decoded)?;
+        let ranges = volume.record_ranges(record_number)?;
+        for edit in split_ranges(
+            &ranges,
+            &original,
+            &decoded,
+            "cross-link",
+            &format!("replace conflicting runs with sparse holes in MFT {record_number}"),
+        ) {
+            plan.add_edit(edit);
+        }
+    }
+    Ok(())
+}
+
+fn push_run(runs: &mut Vec<DataRun>, run: DataRun) {
+    if let Some(last) = runs.last_mut() {
+        if last.is_sparse && run.is_sparse {
+            last.cluster_count += run.cluster_count;
+            return;
+        }
+    }
+    runs.push(run);
+}
+
+fn parse_cross_link_detail(detail: &str) -> Option<(u64, u64, u64, u16)> {
+    let rest = detail.strip_prefix("clusters ")?;
+    let (range, rest) = rest.split_once(" claimed by MFT ")?;
+    let (start, end) = range.split_once("..")?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    let (_previous_record, rest) = rest.split_once(" attribute ")?;
+    let (_previous_attr, rest) = rest.split_once(" and MFT ")?;
+    let (claim_record, rest) = rest.split_once(" attribute ")?;
+    let claim_attr = rest.trim().parse().ok()?;
+    let claim_record = claim_record.parse().ok()?;
+    Some((start, end, claim_record, claim_attr))
 }
 
 fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {
@@ -697,27 +958,11 @@ fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {
         "mft_mirror_mismatch",
         "invalid_extension_base",
         "invalid_file_name_parent",
+        "cross_linked_clusters",
+        "unclaimed_allocated_clusters",
     ];
+    let _ = opts;
     for (kind, count) in &report.finding_counts {
-        if *kind == "cross_linked_clusters" {
-            if opts.cross_link_policy == "report" {
-                plan.block(
-                    "cross_linked_clusters",
-                    None,
-                    format!("{count} cross-linked cluster finding(s); use an explicit cross-link policy"),
-                );
-            } else {
-                plan.block(
-                    "cross_link_policy_not_implemented",
-                    None,
-                    format!(
-                        "{count} cross-linked cluster finding(s) need manual review for policy {}",
-                        opts.cross_link_policy
-                    ),
-                );
-            }
-            continue;
-        }
         if handled.contains(kind) {
             continue;
         }

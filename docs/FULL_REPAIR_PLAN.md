@@ -278,20 +278,24 @@ The first complete implementation slice is now in the tree:
   repair are planned as sector edits.
 - Extension base-reference and FILE_NAME parent reference repairs are planned
   when a single live base/parent is proven.
+- Cross-linked clusters: `--cross-link-policy keep-first` sparsifies the later
+  claim's overlapping data-run ranges (same logical VCN layout, no physical
+  claim overlap); `report` remains the default and blocks execution.
+- `--release-unclaimed` clears `$Bitmap` bits for allocated clusters with no
+  metadata owner; without the flag those findings remain blocked.
 
 Current explicit blockers (reported instead of guessed):
 
 - Directory index extents stored via attribute lists are not rebuilt yet.
-- Cross-linked clusters: `keep-first` and `quarantine-copy` are not implemented;
-  the default `report` policy blocks execution so cluster ownership is never
-  guessed.
-- `unclaimed_allocated_clusters`, `invalid_mft_slot`, `invalid_file_name`,
-  invalid cluster runs, unavailable metadata, and journal replay on physical
-  devices remain report/blocked.
+- `quarantine-copy` cross-link copy/reallocation is not implemented; `keep-first`
+  and `report` are available.
+- `invalid_mft_slot`, `invalid_file_name`, invalid cluster runs, unavailable
+  metadata, and journal replay on physical devices remain report/blocked.
 - A dirty volume with `$LogFile` filled with `0xff` requires
   `--allow-unverified-log` before any write.
 
 Test coverage: `tests/repair_all.rs` verifies a stale-index repair (dry run,
 image output, backup/restore, and confirmation gates), dirty-flag clearing with
-an unverified log, and claimed-cluster bitmap repair. Existing unit and
+an unverified log, claimed-cluster bitmap repair, keep-first cross-link
+sparsification, and explicit unclaimed-cluster release. Existing unit and
 integration tests plus the ignored formatted-image tests pass.

@@ -200,3 +200,83 @@ fn repair_all_repairs_claimed_clusters_marked_free() {
     assert!(check.status.success(), "{}", text(&check));
     assert_eq!(fs::read(&input).unwrap(), damaged);
 }
+
+#[test]
+fn repair_all_keep_first_sparsifies_the_later_cross_linked_claim() {
+    let scratch = Scratch::new();
+    let input = scratch.join("cross.img");
+    let fixed = scratch.join("cross-fixed.img");
+    common::volume_check_image(&input, false, false, false);
+    common::cross_link_index_cluster(&input);
+    let original = fs::read(&input).unwrap();
+
+    let preflight = run(&["fsck", "--check", path(&input), "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert!(
+        report["finding_counts"]
+            .as_object()
+            .unwrap()
+            .contains_key("cross_linked_clusters"),
+        "{report:#}"
+    );
+    let blocked = run(&["repair-all", path(&input)]);
+    assert_eq!(blocked.status.code(), Some(2), "{}", text(&blocked));
+    assert!(
+        text(&blocked).contains("cross_linked_clusters"),
+        "{}",
+        text(&blocked)
+    );
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+        "--cross-link-policy",
+        "keep-first",
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed), "--json"]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn repair_all_can_release_unclaimed_allocations_only_with_flag() {
+    let scratch = Scratch::new();
+    let input = scratch.join("unclaimed.img");
+    let fixed = scratch.join("unclaimed-fixed.img");
+    let original = common::volume_check_image(&input, false, false, false);
+    let mut damaged = original.clone();
+    let bitmap = common::MFT + 6 * common::RECORD + 56 + 24;
+    damaged[bitmap] ^= 0x80;
+    damaged[bitmap + 1] ^= 0x07;
+    fs::write(&input, &damaged).unwrap();
+
+    let blocked = run(&["repair-all", path(&input)]);
+    assert_eq!(blocked.status.code(), Some(2), "{}", text(&blocked));
+    assert!(
+        text(&blocked).contains("unclaimed_allocated_clusters"),
+        "{}",
+        text(&blocked)
+    );
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+        "--release-unclaimed",
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    let fixed_bytes = fs::read(&fixed).unwrap();
+    assert_eq!(
+        &fixed_bytes[bitmap..bitmap + 2],
+        &original[bitmap..bitmap + 2]
+    );
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
