@@ -888,12 +888,22 @@ fn plan_cross_links(
         BTreeMap::new();
     if quarantine {
         let bitmap = bitmap.as_mut().unwrap();
+        // Mark all existing claims in the working bitmap so free-cluster search
+        // cannot hand out a cluster that the volume bitmap has not marked yet.
+        for claim in claims {
+            let start = usize::try_from(claim.start).context("cluster claim overflow")?;
+            let end = usize::try_from(claim.end).context("cluster claim overflow")?;
+            if start < end && end <= cluster_count as usize {
+                crate::fsck::set_bits(bitmap, start, end);
+            }
+        }
+        let mut allocation_cursor = 0u64;
         for (record_number, attrs) in &edits_by_record {
             for (attr_id, ranges) in attrs {
                 for range in ranges {
                     let count = range.end - range.start;
                     let Some(start_cluster) =
-                        find_free_cluster_run(bitmap, cluster_count, claims, count)?
+                        find_free_cluster_run(bitmap, cluster_count, count, &mut allocation_cursor)
                     else {
                         plan.block(
                             "cross_linked_clusters",
@@ -1093,35 +1103,56 @@ fn plan_cross_links(
 fn find_free_cluster_run(
     bitmap: &[u8],
     cluster_count: u64,
-    claims: &[std::ops::Range<u64>],
     needed: u64,
-) -> Result<Option<u64>> {
+    cursor: &mut u64,
+) -> Option<u64> {
     if needed == 0 || needed > cluster_count {
-        return Ok(None);
+        return None;
     }
-    let mut run_start = None;
-    let mut run_len = 0u64;
-    for cluster in 0..cluster_count {
-        let allocated = bitmap
-            .get((cluster / 8) as usize)
-            .is_some_and(|byte| byte & (1 << (cluster % 8)) != 0);
-        let claimed = claims
-            .iter()
-            .any(|range| cluster >= range.start && cluster < range.end);
-        if !allocated && !claimed {
-            if run_start.is_none() {
-                run_start = Some(cluster);
+    let scan = |from: u64, to: u64| -> Option<u64> {
+        let mut cluster = from;
+        while cluster < to {
+            let byte_index = (cluster / 8) as usize;
+            let Some(&byte) = bitmap.get(byte_index) else {
+                break;
+            };
+            let bit_offset = (cluster % 8) as u32;
+            let available = (!byte) & (0xffu8 << bit_offset);
+            if available == 0 {
+                cluster = ((byte_index as u64) + 1) * 8;
+                continue;
             }
-            run_len += 1;
-            if run_len == needed {
-                return Ok(run_start);
+            let next = (byte_index as u64) * 8 + u64::from(available.trailing_zeros());
+            let start = next;
+            let mut end = start;
+            while end < to && end - start < needed {
+                let b = bitmap
+                    .get((end / 8) as usize)
+                    .copied()
+                    .unwrap_or(0xff);
+                if b & (1 << (end % 8)) != 0 {
+                    break;
+                }
+                end += 1;
             }
-        } else {
-            run_start = None;
-            run_len = 0;
+            if end - start == needed {
+                return Some(start);
+            }
+            cluster = end.max(start + 1);
+        }
+        None
+    };
+    if let Some(found) = scan(*cursor, cluster_count) {
+        *cursor = found + needed;
+        return Some(found);
+    }
+    if *cursor != 0 {
+        if let Some(found) = scan(0, *cursor) {
+            *cursor = found + needed;
+            return Some(found);
         }
     }
-    Ok(None)
+    None
 }
 
 fn push_run(runs: &mut Vec<DataRun>, run: DataRun) {
