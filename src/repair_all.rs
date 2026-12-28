@@ -1396,18 +1396,19 @@ fn execute_image_copy(source: &Path, output: &Path, plan: &Plan, opts: &Options)
 
 fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
     let mut target = WriteTarget::open(source)?;
+    let volume = Volume::open(target.file.try_clone()?, false)?;
+    let file_len = volume.size();
     if let Some(backup) = &opts.backup {
-        let volume = Volume::open(target.file.try_clone()?, false)?;
-        let backup_file = BackupFile {
-            version: BACKUP_VERSION,
-            serial: volume.boot.volume_serial,
-            bytes: volume.size(),
-            edits: plan.edits.clone(),
-        };
-        let _ = volume;
-        save_backup(backup, &backup_file)?;
+        save_backup(
+            backup,
+            &BackupFile {
+                version: BACKUP_VERSION,
+                serial: volume.boot.volume_serial,
+                bytes: file_len,
+                edits: plan.edits.clone(),
+            },
+        )?;
     }
-    let file_len = target.file.metadata()?.len();
     for edit in &plan.edits {
         ensure!(
             edit.offset + edit.replacement.len() as u64 <= file_len,
@@ -1424,11 +1425,14 @@ fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
         target.file.seek(SeekFrom::Start(edit.offset))?;
         target.file.write_all(&edit.replacement)?;
     }
-    target.file.sync_all()?;
     #[cfg(target_os = "macos")]
     if target.claim.is_some() {
         crate::macos_disk::sync_device(&target.file)?;
+    } else {
+        target.file.sync_all()?;
     }
+    #[cfg(not(target_os = "macos"))]
+    target.file.sync_all()?;
     Ok(())
 }
 
@@ -1485,6 +1489,13 @@ pub(crate) fn restore_backup(source: &Path, backup_path: &Path) -> Result<()> {
             target.file.write_all(&edit.original)?;
         }
     }
+    #[cfg(target_os = "macos")]
+    if target.claim.is_some() {
+        crate::macos_disk::sync_device(&target.file)?;
+    } else {
+        target.file.sync_all()?;
+    }
+    #[cfg(not(target_os = "macos"))]
     target.file.sync_all()?;
     Ok(())
 }
