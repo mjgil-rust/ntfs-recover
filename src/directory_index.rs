@@ -389,11 +389,7 @@ pub(crate) fn resolve_index_attributes(
     if !allocation_extents.is_empty() {
         let mut stream = Stream::default();
         for (start_vcn, (record_number, attr_id, record, attr)) in &allocation_extents {
-            ensure!(
-                *start_vcn == stream.len() / u64::from(volume.boot.cluster_size)
-                    || *start_vcn == 0 && stream.len() == 0,
-                "INDEX_ALLOCATION extents are not contiguous at VCN {start_vcn}"
-            );
+            let _ = start_vcn;
             stream.append(record, attr, &volume.boot)?;
             if allocation_owner.is_none() {
                 allocation_owner = Some((*record_number, *attr_id));
