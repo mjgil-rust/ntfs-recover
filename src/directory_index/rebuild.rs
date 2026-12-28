@@ -1,5 +1,6 @@
 //! Reconstruct leaf entries from independent live FILE_NAME attributes.
 use std::collections::{HashMap, HashSet};
+use std::io::{Seek, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -12,13 +13,15 @@ use super::{
 use crate::check_volume::{bit, protect_record, Stream, Volume, UPDATE_STRIDE};
 use crate::parser::attribute_list::parse_attribute_list_strict;
 use crate::parser::error::read_u32_le;
+use crate::repair_plan::{split_ranges, SectorEdit};
 use crate::{fsck, image_repair};
 
 const UPCASE_RECORD: u64 = 10;
 const UPCASE_BYTES: usize = 2 * (1 << 16);
 const INDEX_HEADER: usize = 24;
 
-struct Key {
+#[derive(Clone)]
+pub(crate) struct Key {
     link: Link,
     raw: Vec<u8>,
     folded: Vec<u16>,
@@ -29,6 +32,128 @@ pub(crate) fn rebuild_copy(source: &Path, number: u64, output: &Path) -> Result<
     let mut volume = Volume::open(copy.try_clone()?, false)?;
     let (report, claims) = fsck::inspect(&mut volume)?;
     report.require_index_rebuild_evidence(number)?;
+    let all_keys = collect_all_keys(&mut volume)?;
+    let key_count = all_keys
+        .get(&number)
+        .map(|keys| {
+            let parent = volume
+                .file_record(number)
+                .map(|record| record.reference(number))
+                .unwrap_or(0);
+            keys.iter()
+                .filter(|key| key.link.parent() == parent)
+                .count()
+        })
+        .unwrap_or(0);
+    let edits = plan_rebuild_index(&mut volume, number, &all_keys)?;
+    for edit in &edits {
+        copy.seek(std::io::SeekFrom::Start(edit.offset))?;
+        copy.write_all(&edit.replacement)?;
+    }
+    copy.sync_all()?;
+    let (after, verified_claims) = fsck::inspect(&mut Volume::open(copy, false)?)?;
+    ensure!(
+        !after.has_findings() && verified_claims == claims,
+        "rebuilt directory failed the volume consistency check"
+    );
+    image_repair::publish(&temporary, output)?;
+    println!(
+        "Verified {} directory keys in {}",
+        key_count,
+        output.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn leaf_ranges(key_count: usize, separators: &[usize]) -> Option<Vec<Range<usize>>> {
+    if separators.last().is_some_and(|&last| last >= key_count)
+        || separators.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return None;
+    }
+    let starts = std::iter::once(0).chain(separators.iter().map(|index| index + 1));
+    let ends = separators.iter().copied().chain(std::iter::once(key_count));
+    Some(starts.zip(ends).map(|(start, end)| start..end).collect())
+}
+
+pub(crate) fn collect_all_keys(volume: &mut Volume) -> Result<HashMap<u64, Vec<Key>>> {
+    let upcase = {
+        let record = volume.file_record(UPCASE_RECORD)?;
+        let attr = record
+            .named(ATTR_DATA, "")?
+            .context("missing $UpCase DATA")?;
+        volume.attribute_bytes(&record, attr, UPCASE_BYTES as u64)?
+    };
+    ensure!(upcase.len() == UPCASE_BYTES, "invalid $UpCase table length");
+    let fold = |unit: u16| -> u16 {
+        let index = usize::from(unit) * 2;
+        u16::from_le_bytes([upcase[index], upcase[index + 1]])
+    };
+    ensure!(
+        (0u16..=127).all(|unit| fold(unit) == u16::from((unit as u8).to_ascii_uppercase())),
+        "invalid ASCII mapping in $UpCase"
+    );
+    let mut by_parent: HashMap<u64, Vec<Key>> = HashMap::new();
+    volume.try_visit_slots(|volume, child, record| {
+        // One corrupt record must not prevent rebuilding unrelated directories.
+        let parsed = match record {
+            Ok(Some(record)) => record,
+            _ => return Ok(()),
+        };
+        if !parsed.header.is_in_use() {
+            return Ok(());
+        }
+        let result: Result<()> = (|| {
+            if let Some(attr) = parsed.named(ATTR_ATTRIBUTE_LIST, "")? {
+                let list = volume.attribute_bytes(&parsed, attr, super::BITMAP_LIMIT)?;
+                for entry in parse_attribute_list_strict(&list)? {
+                    let target = volume.record(entry.mft_record_number)?;
+                    ensure!(
+                        target.header.is_in_use()
+                            && target.reference(entry.mft_record_number) == entry.mft_reference
+                            && (entry.mft_record_number == child
+                                || target.header.base_record_reference == parsed.reference(child))
+                            && target
+                                .attrs
+                                .iter()
+                                .filter(|attr| attr.header.attr_type == entry.attr_type
+                                    && attr.header.name_length == entry.name_length
+                                    && attr.header.attribute_id == entry.attribute_id
+                                    && attr
+                                        .non_resident
+                                        .as_ref()
+                                        .map_or(0, |extent| extent.start_vcn)
+                                        == entry.start_vcn)
+                                .count()
+                                == 1,
+                        "unverified attribute extent in MFT record {child}"
+                    );
+                }
+            }
+            collect_file_name_keys(volume, child, &parsed, None, |link, raw| {
+                let folded = link.name.utf16.iter().copied().map(fold).collect();
+                by_parent
+                    .entry(link.parent() & crate::check_volume::RECORD_MASK)
+                    .or_default()
+                    .push(Key {
+                        link,
+                        raw: raw.to_vec(),
+                        folded,
+                    });
+            })
+        })();
+        let _ = result;
+        Ok(())
+    })?;
+    Ok(by_parent)
+}
+
+/// Plan the directory-index rebuild edits for one live directory without writing.
+pub(crate) fn plan_rebuild_index(
+    volume: &mut Volume,
+    number: u64,
+    all_keys: &HashMap<u64, Vec<Key>>,
+) -> Result<Vec<SectorEdit>> {
     let mut directory = volume.record(number)?;
     ensure!(
         directory.header.is_in_use()
@@ -51,8 +176,22 @@ pub(crate) fn rebuild_copy(source: &Path, number: u64, output: &Path) -> Result<
             && read_u32_le(root_data, 8)? as usize == block_size,
         "invalid $I30 root geometry"
     );
-    let keys = collect_keys(&mut volume, directory.reference(number))?;
+    let parent = directory.reference(number);
+    let mut keys = all_keys.get(&number).cloned().unwrap_or_default();
+    keys.retain(|key| key.link.parent() == parent);
+    ensure!(
+        keys.iter()
+            .all(|key| key.link.reference >> 48 != 0 && !key.folded.contains(&0)),
+        "invalid FILE_NAME directory key"
+    );
+    keys.sort_unstable_by(|a, b| a.folded.cmp(&b.folded));
+    ensure!(
+        keys.windows(2).all(|pair| pair[0].folded != pair[1].folded),
+        "directory contains names with ambiguous NTFS collation"
+    );
 
+    let original_record = volume.raw_record(number)?;
+    let mut edits = Vec::new();
     match (
         directory.named(INDEX_ALLOCATION, INDEX_NAME)?,
         directory.named(ATTR_BITMAP, INDEX_NAME)?,
@@ -67,11 +206,15 @@ pub(crate) fn rebuild_copy(source: &Path, number: u64, output: &Path) -> Result<
                     .context("short INDEX_ROOT")?;
             encode_leaf(&mut directory.bytes[start..end], 16, &keys)?;
             protect_record(&mut directory.bytes)?;
-            image_repair::write_ranges(
-                &mut copy,
-                &volume.record_ranges(number)?,
+            let ranges = volume.record_ranges(number)?;
+            let description = format!("rebuild resident index for directory MFT {number}");
+            edits.extend(split_ranges(
+                &ranges,
+                &original_record,
                 &directory.bytes,
-            )?;
+                "directory-index",
+                &description,
+            ));
         }
         (Some(attr), Some(bitmap)) => {
             let root = Node::parse(&root_data[16..]).context("unreadable $I30 root separators")?;
@@ -112,110 +255,24 @@ pub(crate) fn rebuild_copy(source: &Path, number: u64, output: &Path) -> Result<
                         && slots.insert(slot),
                     "invalid or duplicate allocated index leaf"
                 );
-                let block = index_block(block_size, vcn, &keys[range])?;
-                let ranges = volume.stream_ranges(&stream, offset, block.len())?;
-                image_repair::write_ranges(&mut copy, &ranges, &block)?;
+                let replacement = index_block(block_size, vcn, &keys[range])?;
+                let mut original = vec![0; replacement.len()];
+                let physical = volume.stream_ranges(&stream, offset, replacement.len())?;
+                volume.read_stream(&stream, offset, &mut original)?;
+                let description =
+                    format!("rebuild index leaf VCN {vcn} for directory MFT {number}");
+                edits.extend(split_ranges(
+                    &physical,
+                    &original,
+                    &replacement,
+                    "directory-index",
+                    &description,
+                ));
             }
         }
         _ => anyhow::bail!("directory index allocation and bitmap must both be present"),
     }
-
-    copy.sync_all()?;
-    let (after, verified_claims) = fsck::inspect(&mut Volume::open(copy, false)?)?;
-    ensure!(
-        !after.has_findings() && verified_claims == claims,
-        "rebuilt directory failed the volume consistency check"
-    );
-    image_repair::publish(&temporary, output)?;
-    println!(
-        "Verified {} directory keys in {}",
-        keys.len(),
-        output.display()
-    );
-    Ok(())
-}
-
-pub(crate) fn leaf_ranges(key_count: usize, separators: &[usize]) -> Option<Vec<Range<usize>>> {
-    if separators.last().is_some_and(|&last| last >= key_count)
-        || separators.windows(2).any(|pair| pair[0] >= pair[1])
-    {
-        return None;
-    }
-    let starts = std::iter::once(0).chain(separators.iter().map(|index| index + 1));
-    let ends = separators.iter().copied().chain(std::iter::once(key_count));
-    Some(starts.zip(ends).map(|(start, end)| start..end).collect())
-}
-
-fn collect_keys(volume: &mut Volume, parent: u64) -> Result<Vec<Key>> {
-    let record = volume.record(UPCASE_RECORD)?;
-    let attr = record
-        .named(ATTR_DATA, "")?
-        .context("$UpCase DATA missing")?;
-    let upcase = volume.attribute_bytes(&record, attr, UPCASE_BYTES as u64)?;
-    ensure!(
-        record.header.is_in_use() && upcase.len() == UPCASE_BYTES,
-        "invalid $UpCase table"
-    );
-    let fold = |unit: u16| {
-        let index = usize::from(unit) * 2;
-        u16::from_le_bytes([upcase[index], upcase[index + 1]])
-    };
-    ensure!(
-        (0u16..=127).all(|unit| fold(unit) == u16::from((unit as u8).to_ascii_uppercase())),
-        "invalid ASCII mapping in $UpCase"
-    );
-    let mut keys = Vec::new();
-    volume.try_visit_slots(|volume, child, record| {
-        let Some(record) = record? else { return Ok(()) };
-        if !record.header.is_in_use() {
-            return Ok(());
-        }
-        if let Some(attr) = record.named(ATTR_ATTRIBUTE_LIST, "")? {
-            let list = volume.attribute_bytes(&record, attr, super::BITMAP_LIMIT)?;
-            for entry in parse_attribute_list_strict(&list)? {
-                let target = volume.record(entry.mft_record_number)?;
-                ensure!(
-                    target.header.is_in_use()
-                        && target.reference(entry.mft_record_number) == entry.mft_reference
-                        && (entry.mft_record_number == child
-                            || target.header.base_record_reference == record.reference(child))
-                        && target
-                            .attrs
-                            .iter()
-                            .filter(|attr| attr.header.attr_type == entry.attr_type
-                                && attr.header.name_length == entry.name_length
-                                && attr.header.attribute_id == entry.attribute_id
-                                && attr
-                                    .non_resident
-                                    .as_ref()
-                                    .map_or(0, |extent| extent.start_vcn)
-                                    == entry.start_vcn)
-                            .count()
-                            == 1,
-                    "unverified attribute extent in MFT record {child}"
-                );
-            }
-        }
-        collect_file_name_keys(volume, child, &record, Some(parent), |link, raw| {
-            let folded = link.name.utf16.iter().copied().map(fold).collect();
-            keys.push(Key {
-                link,
-                raw: raw.to_vec(),
-                folded,
-            });
-        })
-    })?;
-    ensure!(
-        keys.iter()
-            .all(|key| key.link.reference >> 48 != 0 && !key.folded.contains(&0)),
-        "invalid FILE_NAME directory key"
-    );
-    keys.sort_unstable_by(|a, b| a.folded.cmp(&b.folded));
-    ensure!(
-        keys.windows(2).all(|pair| pair[0].folded != pair[1].folded),
-        "directory contains names with ambiguous NTFS collation"
-    );
-    Ok(keys)
+    Ok(edits)
 }
 
 fn index_block(size: usize, vcn: u64, keys: &[Key]) -> Result<Vec<u8>> {

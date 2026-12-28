@@ -20,6 +20,20 @@ pub struct LogReport {
     pub detail: String,
 }
 
+impl LogReport {
+    pub(crate) fn state_str(&self) -> &'static str {
+        match self.state {
+            LogState::Empty => "empty",
+            LogState::Clean => "clean",
+            LogState::MayNeedReplay => "may_need_replay",
+            LogState::Indeterminate => "indeterminate",
+        }
+    }
+    pub(crate) fn state_detail(&self) -> Option<&str> {
+        (!self.detail.is_empty()).then_some(self.detail.as_str())
+    }
+}
+
 pub fn inspect(volume: &mut Volume) -> LogReport {
     inspect_stream(volume).unwrap_or_else(|error| LogReport {
         state: LogState::Indeterminate,

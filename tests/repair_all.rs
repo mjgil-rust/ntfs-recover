@@ -1,0 +1,202 @@
+#[allow(dead_code)]
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::{inject_stale_alias, Scratch};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn format_image(image: &Path) {
+    if Command::new("mkntfs").arg("--version").output().is_err() {
+        return;
+    }
+    fs::File::create(image)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let result = Command::new("mkntfs")
+        .args(["-F", "-Q", "-s", "512", "-c", "4096", path(image)])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+}
+
+#[test]
+fn repair_all_plans_and_rebuilds_a_stale_index_on_an_image() {
+    if !Path::new("/opt/homebrew/sbin/mkntfs").exists()
+        && Command::new("mkntfs").arg("--version").output().is_err()
+    {
+        return;
+    }
+    let scratch = Scratch::new();
+    let input = scratch.join("input.img");
+    let payload = scratch.join("payload.txt");
+    let fixed = scratch.join("fixed.img");
+    let backup = scratch.join("backup.json");
+
+    format_image(&input);
+    if !input.exists() {
+        return;
+    }
+    fs::write(&payload, b"repair-all oracle\n").unwrap();
+    let copied = Command::new("ntfscp")
+        .args([path(&input), path(&payload), "/Keep.txt"])
+        .output()
+        .unwrap();
+    assert!(copied.status.success(), "{}", text(&copied));
+    inject_stale_alias(&input);
+    let damaged = fs::read(&input).unwrap();
+
+    let dry = run(&["repair-all", path(&input), "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(plan["dry_run"], true);
+    assert!(plan["planned_edits"].as_u64().unwrap() > 0);
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let apply = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+        "--backup",
+        path(&backup),
+    ]);
+    assert!(apply.status.success(), "{}", text(&apply));
+    let check = run(&["fsck", "--check", path(&fixed), "--json"]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+    assert!(!text(&apply).contains("Hush.txt"));
+
+    let in_place = scratch.join("in-place.img");
+    fs::write(&in_place, &damaged).unwrap();
+    let refused = run(&["repair-all", path(&in_place), "--execute"]);
+    assert!(!refused.status.success());
+    assert!(text(&refused).contains("--backup"));
+    let no_confirm = run(&["repair-all", path(&in_place), "--execute", "--no-backup"]);
+    assert!(!no_confirm.status.success());
+    assert!(text(&no_confirm).contains("--yes-no-backup"));
+
+    let backup_path = scratch.join("in-place-backup.json");
+    let applied = run(&[
+        "repair-all",
+        path(&in_place),
+        "--execute",
+        "--backup",
+        path(&backup_path),
+    ]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    let restored = run(&[
+        "restore-repair",
+        path(&in_place),
+        "--backup",
+        path(&backup_path),
+    ]);
+    assert!(restored.status.success(), "{}", text(&restored));
+    assert_eq!(fs::read(&in_place).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_clears_dirty_flag_when_logfile_is_unverified() {
+    let scratch = Scratch::new();
+    let input = scratch.join("dirty.img");
+    let fixed = scratch.join("dirty-fixed.img");
+    let original = common::volume_check_image(&input, true, false, false);
+    let preflight = run(&["fsck", "--check", path(&input), "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert_eq!(report["dirty"], true, "{report:#}");
+
+    let refused = run(&["repair-all", path(&input)]);
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("logfile_unverified"),
+        "{}",
+        text(&refused)
+    );
+
+    let plan = run(&[
+        "repair-all",
+        path(&input),
+        "--allow-unverified-log",
+        "--json",
+    ]);
+    assert!(plan.status.success(), "{}", text(&plan));
+    let planned: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert!(
+        planned["planned_edits"].as_u64().unwrap() > 0,
+        "{planned:#}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), original);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--allow-unverified-log",
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_ne!(fs::read(&fixed).unwrap(), original);
+}
+
+#[test]
+fn repair_all_repairs_claimed_clusters_marked_free() {
+    let scratch = Scratch::new();
+    let input = scratch.join("bitmap.img");
+    let fixed = scratch.join("bitmap-fixed.img");
+    let original = common::volume_check_image(&input, false, false, false);
+    let mut damaged = original.clone();
+    let bitmap = common::MFT + 6 * common::RECORD + 56 + 24;
+    damaged[bitmap] &= !0x80;
+    fs::write(&input, &damaged).unwrap();
+    let preflight = run(&["fsck", "--check", path(&input), "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert!(
+        report["finding_counts"]
+            .as_object()
+            .unwrap()
+            .contains_key("claimed_clusters_marked_free"),
+        "{report:#}"
+    );
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let fixed_bytes = fs::read(&fixed).unwrap();
+    assert_eq!(
+        &fixed_bytes[bitmap..bitmap + 2],
+        &original[bitmap..bitmap + 2]
+    );
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}

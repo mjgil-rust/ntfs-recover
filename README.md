@@ -95,6 +95,43 @@ command opens the source read-only. It does not replay the NTFS journal or
 repair metadata. Directory indexes that need attribute-list support are
 reported as incomplete.
 
+### Plan or execute a full-volume repair
+
+```sh
+# Default: read-only dry-run plan with phase/edit/blocked summary
+rust-ntfs-recover repair-all partition.img
+rust-ntfs-recover repair-all partition.img --json
+
+# Write a verified repaired image (source image must be a regular file)
+rust-ntfs-recover repair-all partition.img --execute --output repaired.img
+
+# In-place on an unmounted macOS partition, with a durable sector backup
+rust-ntfs-recover repair-all /dev/rdiskNsM --execute --backup repair-backup.json
+rust-ntfs-recover restore-repair /dev/rdiskNsM --backup repair-backup.json
+
+# Explicit permanent in-place mode without a backup file
+rust-ntfs-recover repair-all /dev/rdiskNsM --execute --no-backup --yes-no-backup \
+    --allow-unverified-log
+```
+
+`repair-all` plans and executes safe metadata phases in order:
+
+- `$MFTMirr` synchronization with primary MFT records
+- invalid MFT extension base-reference repair (when one live base is proven)
+- `FILE_NAME` parent sequence/reference repair (when the parent directory is proven)
+- directory index rebuilds (stale/missing/duplicate/name-mismatch entries) for all affected directories, using one MFT name scan
+- MFT allocation bitmap updates for live records marked free and empty/unused slots marked allocated
+- dirty/chkdsk volume flag clearing (with `--allow-unverified-log` when `$LogFile` is 0xff)
+- cluster bitmap repairs marking proven ownership allocated
+
+Unsupported findings (cross-linked clusters, directory index extents in attribute
+lists, unclaimed allocations, and other unrepairable metadata) are listed as
+blocked; execute refuses to proceed unless `--allow-partial` is supplied. A
+repaired image is published only after a full `fsck --check` passes. In-place
+device execution requires an unmounted macOS partition claimed through Disk
+Arbitration; `--no-backup` requires explicit `--yes-no-backup` confirmation.
+See [`docs/FULL_REPAIR_PLAN.md`](docs/FULL_REPAIR_PLAN.md) for the full design.
+
 ### Repair a partition image
 
 ```sh

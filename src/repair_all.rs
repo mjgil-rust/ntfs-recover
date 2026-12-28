@@ -1,0 +1,1045 @@
+//! Full-volume repair planning and execution (`repair-all`).
+//!
+//! Repairs are planned as sector edits first. A dry run never writes. Execution
+//! can stage a verified image copy, or write an unmounted macOS partition in
+//! place with an optional durable backup / explicit `--no-backup`.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::allocation_repair;
+use crate::check_volume::{open_source, protect_record, source_path, Volume};
+use crate::directory_index;
+use crate::fsck::{self, Report};
+use crate::fsck_log::LogState;
+use crate::image_repair;
+use crate::parser::attribute_list::parse_attribute_list_strict;
+use crate::parser::attributes::{ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME};
+use crate::repair_plan::{split_ranges, SectorEdit};
+
+const VOLUME_INFORMATION: u32 = 0x70;
+const INDEX_KINDS: &[&str] = &[
+    "directory_index_unavailable",
+    "missing index entry",
+    "duplicate index entry",
+    "invalid index reference",
+    "stale reference",
+    "index target has no matching name",
+    "index target marked unused",
+    "MFT allocation mismatch",
+    "index target sequence mismatch",
+    "unreadable index target",
+    "unreadable index target names",
+    "unverified free index target",
+    "incomplete backlink scan",
+];
+
+pub(crate) struct Options {
+    pub execute: bool,
+    pub output: Option<PathBuf>,
+    pub backup: Option<PathBuf>,
+    pub no_backup: bool,
+    pub yes_no_backup: bool,
+    pub allow_unverified_log: bool,
+    pub allow_partial: bool,
+    pub cross_link_policy: String,
+    pub max_records: Option<usize>,
+    pub max_edits: Option<usize>,
+    pub json: bool,
+}
+
+#[derive(Default)]
+struct Plan {
+    edits: Vec<SectorEdit>,
+    phases: BTreeMap<String, PhaseSummary>,
+    blocked: Vec<Blocked>,
+    notes: Vec<String>,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct PhaseSummary {
+    edits: usize,
+    bytes: usize,
+    detail: String,
+}
+
+#[derive(Clone, Serialize)]
+struct Blocked {
+    kind: String,
+    record: Option<u64>,
+    detail: String,
+}
+
+impl Plan {
+    fn add_edit(&mut self, edit: SectorEdit) {
+        let phase = edit.phase.clone();
+        let bytes = edit.replacement.len();
+        self.edits.push(edit);
+        let entry = self.phases.entry(phase).or_default();
+        entry.edits += 1;
+        entry.bytes += bytes;
+    }
+
+    fn block(&mut self, kind: impl Into<String>, record: Option<u64>, detail: impl Into<String>) {
+        self.blocked.push(Blocked {
+            kind: kind.into(),
+            record,
+            detail: detail.into(),
+        });
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct BackupFile {
+    version: u8,
+    serial: u64,
+    bytes: u64,
+    edits: Vec<SectorEdit>,
+}
+
+const BACKUP_VERSION: u8 = 1;
+
+pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
+    if opts.no_backup && !opts.execute {
+        bail!("--no-backup requires --execute");
+    }
+    if opts.no_backup && opts.output.is_some() {
+        bail!("--no-backup is only valid for in-place execution; use --output for image mode");
+    }
+    if opts.execute && opts.output.is_none() && !opts.no_backup && opts.backup.is_none() {
+        bail!("in-place execution requires --backup <file> or explicit --no-backup");
+    }
+    if opts.no_backup && !opts.yes_no_backup {
+        bail!("--no-backup requires --yes-no-backup to confirm permanent writes");
+    }
+    if !matches!(
+        opts.cross_link_policy.as_str(),
+        "report" | "keep-first" | "quarantine-copy"
+    ) {
+        bail!("unknown cross-link policy: {}", opts.cross_link_policy);
+    }
+
+    let mut volume = Volume::open(open_source(source)?, false)?;
+    if let Some(error) = volume.allocation_issue() {
+        bail!("cannot repair without a valid MFT allocation bitmap: {error:#}");
+    }
+    let (report, claims) = fsck::inspect(&mut volume)?;
+    let mut plan = Plan::default();
+
+    let log_empty_ff =
+        report.logfile.state == LogState::Empty && report.logfile.detail.contains("0xff");
+    if !matches!(report.logfile.state, LogState::Empty | LogState::Clean) {
+        plan.block(
+            "logfile_requires_recovery",
+            Some(2),
+            format!("{}: {}", report.logfile.state_str(), report.logfile.detail),
+        );
+    } else if log_empty_ff && report.dirty == Some(true) && !opts.allow_unverified_log {
+        plan.block(
+            "logfile_unverified",
+            Some(2),
+            "$LogFile is filled with 0xff while the volume is dirty; pass --allow-unverified-log to repair",
+        );
+    }
+
+    if plan.blocked.is_empty() {
+        plan_extension_bases(&mut volume, &report, &mut plan)?;
+        plan_parent_references(&mut volume, &report, &mut plan)?;
+        plan_directory_indexes(&mut volume, &report, opts, &mut plan)?;
+        plan_mft_allocation(&mut volume, &report, opts, &mut plan)?;
+        plan_dirty_flag(&mut volume, &report, &mut plan)?;
+        plan_cluster_bitmap(&mut volume, &report, &claims, &mut plan)?;
+        plan_unhandled(&report, opts, &mut plan);
+        validate_edits(&mut plan.edits)?;
+        plan_mirror_sync(source, &mut plan)?;
+        validate_edits(&mut plan.edits)?;
+    }
+
+    // Validate edits do not overlap before any execution.
+    validate_edits(&mut plan.edits)?;
+    if let Some(limit) = opts.max_edits {
+        ensure!(
+            plan.edits.len() <= limit,
+            "planned {} edits exceeds --max-edits {limit}",
+            plan.edits.len()
+        );
+    }
+
+    if !opts.execute {
+        print_plan(source, &report, &plan, opts)?;
+        return Ok(plan.blocked.is_empty());
+    }
+
+    if !plan.blocked.is_empty() && !opts.allow_partial {
+        bail!(
+            "repair has {} blocked finding(s); resolve them or pass --allow-partial",
+            plan.blocked.len()
+        );
+    }
+    if plan.edits.is_empty() {
+        print_plan(source, &report, &plan, opts)?;
+        return Ok(plan.blocked.is_empty());
+    }
+
+    if let Some(output) = &opts.output {
+        execute_image_copy(source, output, &plan, opts)?;
+        let after = fsck::check(output)?;
+        report_result(output, &after, &plan, opts)?;
+        return Ok(!after.has_findings());
+    }
+
+    execute_in_place(source, &plan, opts)?;
+    let after = fsck::check(source)?;
+    report_result(source, &after, &plan, opts)?;
+    Ok(!after.has_findings())
+}
+
+fn plan_mirror_sync(source: &Path, plan: &mut Plan) -> Result<()> {
+    // Compute the final primary MFT records with every planned edit applied,
+    // then make $MFTMirr match them (including edits to records 0..3 such as
+    // volume flags or the MFT allocation bitmap).
+    let mut volume = Volume::open(open_source(source)?, false)?;
+    let size = u64::from(volume.boot.mft_record_size);
+    let record = volume.file_record(1)?;
+    let attr = record
+        .named(ATTR_DATA, "")?
+        .context("$MFTMirr DATA missing")?;
+    let stream = crate::check_volume::Stream::single(&record, attr, &volume.boot)?;
+    // Build final bytes for the first mirror-covered primary records by applying
+    // planned edits that overlap each record range.
+    let expected = 4.max(u64::from(volume.boot.cluster_size) / size);
+    let mut mismatches = Vec::new();
+    for number in 0..expected.min(volume.record_count()) {
+        let mut primary = volume.raw_record(number)?;
+        let ranges = volume.record_ranges(number)?;
+        let mut cursor = 0usize;
+        for (range_offset, length) in &ranges {
+            let range_end = range_offset + *length as u64;
+            for edit in &plan.edits {
+                let edit_end = edit.offset + edit.replacement.len() as u64;
+                let start = (*range_offset).max(edit.offset);
+                let end = range_end.min(edit_end);
+                if start < end {
+                    let dst = cursor + (start - range_offset) as usize;
+                    let src = (start - edit.offset) as usize;
+                    let len = (end - start) as usize;
+                    primary[dst..dst + len].copy_from_slice(&edit.replacement[src..src + len]);
+                }
+            }
+            cursor += *length;
+        }
+        mismatches.push((number, primary));
+    }
+    for (number, primary) in mismatches {
+        let mut mirror = vec![0; size as usize];
+        volume.read_stream(&stream, number * size, &mut mirror)?;
+        if mirror != primary {
+            let ranges = volume.stream_ranges(&stream, number * size, primary.len())?;
+            for edit in split_ranges(
+                &ranges,
+                &mirror,
+                &primary,
+                "mft-mirror",
+                &format!("copy primary MFT record {number} into $MFTMirr"),
+            ) {
+                plan.add_edit(edit);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_extension_bases(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
+    let affected: BTreeSet<u64> = report
+        .all_findings
+        .iter()
+        .filter(|finding| finding.kind == "invalid_extension_base")
+        .filter_map(|finding| finding.record)
+        .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    // Find live base records whose attribute list references each extension.
+    let mut candidates: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    volume.try_visit_slots(|volume, base_number, record| {
+        let Some(record) = record? else { return Ok(()) };
+        if !record.header.is_in_use() || !record.header.is_base_record() {
+            return Ok(());
+        }
+        let result: Result<()> = (|| {
+            let Some(attr) = record.named(ATTR_ATTRIBUTE_LIST, "")? else {
+                return Ok(());
+            };
+            let bytes = volume.attribute_bytes(&record, attr, 16 * 1024 * 1024)?;
+            for entry in parse_attribute_list_strict(&bytes)? {
+                if affected.contains(&entry.mft_record_number) {
+                    candidates
+                        .entry(entry.mft_record_number)
+                        .or_default()
+                        .push(base_number);
+                }
+            }
+            Ok(())
+        })();
+        let _ = result;
+        Ok(())
+    })?;
+    for number in affected {
+        let extension = match volume.file_record(number) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "invalid_extension_base",
+                    Some(number),
+                    format!("extension record unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        let unique: BTreeSet<u64> = candidates
+            .remove(&number)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if unique.len() != 1 {
+            plan.block(
+                "invalid_extension_base",
+                Some(number),
+                format!(
+                    "could not identify one live base record from attribute lists (candidates: {unique:?})"
+                ),
+            );
+            continue;
+        }
+        let base_number = *unique.iter().next().unwrap();
+        let base = volume.file_record(base_number)?;
+        if !(base.header.is_in_use() && base.header.is_base_record()) {
+            plan.block(
+                "invalid_extension_base",
+                Some(number),
+                format!("candidate base MFT {base_number} is not a live base record"),
+            );
+            continue;
+        }
+        let new_ref = base.reference(base_number);
+        if extension.header.base_record_reference == new_ref {
+            continue;
+        }
+        let original = volume.raw_record(number)?;
+        let mut decoded = extension.bytes.clone();
+        decoded[32..40].copy_from_slice(&new_ref.to_le_bytes());
+        protect_record(&mut decoded)?;
+        let ranges = volume.record_ranges(number)?;
+        for edit in split_ranges(
+            &ranges,
+            &original,
+            &decoded,
+            "extension-base",
+            &format!("fix base reference of MFT extension {number} to MFT {base_number}"),
+        ) {
+            plan.add_edit(edit);
+        }
+    }
+    Ok(())
+}
+
+fn plan_parent_references(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
+    let affected: BTreeSet<u64> = report
+        .all_findings
+        .iter()
+        .filter(|finding| finding.kind == "invalid_file_name_parent")
+        .filter_map(|finding| finding.record)
+        .collect();
+    for number in affected {
+        let record = match volume.file_record(number) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "invalid_file_name_parent",
+                    Some(number),
+                    format!("record unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        let original = volume.raw_record(number)?;
+        let mut decoded = record.bytes.clone();
+        let mut changed = false;
+        for attr in record
+            .attrs
+            .iter()
+            .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME)
+        {
+            if attr.header.non_resident {
+                continue;
+            }
+            let resident = attr.resident.as_ref().context("resident header missing")?;
+            let start = attr.header.record_offset + usize::from(resident.content_offset);
+            if start + 8 > decoded.len() {
+                continue;
+            }
+            let parent_ref = u64::from_le_bytes(decoded[start..start + 8].try_into().unwrap());
+            let parent_number = parent_ref & crate::check_volume::RECORD_MASK;
+            if let Ok(parent) = volume.file_record(parent_number) {
+                if parent.header.is_in_use()
+                    && parent.header.is_directory()
+                    && parent.header.is_base_record()
+                {
+                    let correct = parent.reference(parent_number);
+                    if correct != parent_ref {
+                        decoded[start..start + 8].copy_from_slice(&correct.to_le_bytes());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            plan.block(
+                "invalid_file_name_parent",
+                Some(number),
+                "no matching live parent directory could be proven",
+            );
+            continue;
+        }
+        protect_record(&mut decoded)?;
+        let ranges = volume.record_ranges(number)?;
+        for edit in split_ranges(
+            &ranges,
+            &original,
+            &decoded,
+            "file-name-parent",
+            &format!("update FILE_NAME parent references in MFT record {number}"),
+        ) {
+            plan.add_edit(edit);
+        }
+    }
+    Ok(())
+}
+
+fn plan_directory_indexes(
+    volume: &mut Volume,
+    report: &Report,
+    opts: &Options,
+    plan: &mut Plan,
+) -> Result<()> {
+    let mut affected: BTreeSet<u64> = BTreeSet::new();
+    for finding in &report.all_findings {
+        if INDEX_KINDS.contains(&finding.kind) {
+            if let Some(record) = finding.record {
+                affected.insert(record);
+            }
+        }
+        if finding.kind == "unsupported directory attribute list" {
+            if let Some(record) = finding.record {
+                plan.block(
+                    "unsupported directory attribute list",
+                    Some(record),
+                    "directory index extents in an attribute list are not rebuilt yet",
+                );
+            }
+        }
+    }
+    if affected.is_empty() {
+        return Ok(());
+    }
+    log::info!(
+        "Planning directory index rebuilds for {} directories",
+        affected.len()
+    );
+    let all_keys = match directory_index::collect_all_keys(volume) {
+        Ok(keys) => keys,
+        Err(error) => {
+            plan.block(
+                "directory_key_scan",
+                None,
+                format!("could not collect live directory keys: {error:#}"),
+            );
+            return Ok(());
+        }
+    };
+    let mut processed = 0usize;
+    for number in affected {
+        if opts.max_records.is_some_and(|limit| processed >= limit) {
+            plan.block(
+                "max_records",
+                Some(number),
+                "directory rebuild deferred by --max-records",
+            );
+            continue;
+        }
+        processed += 1;
+        match directory_index::plan_rebuild_index(volume, number, &all_keys) {
+            Ok(edits) => {
+                if edits.is_empty() {
+                    plan.notes.push(format!(
+                        "directory MFT {number}: index already matches live names; no edit planned"
+                    ));
+                }
+                for edit in edits {
+                    plan.add_edit(edit);
+                }
+            }
+            Err(error) => plan.block(
+                "directory_index_repair_unavailable",
+                Some(number),
+                format!("{error:#}"),
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn plan_mft_allocation(
+    volume: &mut Volume,
+    report: &Report,
+    _opts: &Options,
+    plan: &mut Plan,
+) -> Result<()> {
+    let mut set_bits = Vec::new();
+    let mut clear_bits = Vec::new();
+    for finding in &report.all_findings {
+        match finding.kind {
+            "mft_record_marked_free" => {
+                let Some(number) = finding.record else {
+                    continue;
+                };
+                match volume.file_record(number) {
+                    Ok(record) if record.header.is_in_use() => set_bits.push(number),
+                    Ok(_) => plan.block(
+                        "mft_record_marked_free",
+                        Some(number),
+                        "record header is not in use; refusing to allocate it",
+                    ),
+                    Err(error) => plan.block(
+                        "mft_record_marked_free",
+                        Some(number),
+                        format!("unreadable live record: {error:#}"),
+                    ),
+                }
+            }
+            "mft_record_marked_allocated" => {
+                let Some(number) = finding.record else {
+                    continue;
+                };
+                let raw = match volume.raw_record(number) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        plan.block(
+                            "mft_record_marked_allocated",
+                            Some(number),
+                            format!("record unreadable: {error:#}"),
+                        );
+                        continue;
+                    }
+                };
+                let safe = if raw.iter().all(|&byte| byte == 0) {
+                    true
+                } else {
+                    match volume.file_record(number) {
+                        Ok(record) => {
+                            !record.header.is_in_use()
+                                && record.header.hard_link_count == 0
+                                && record.header.base_record_reference == 0
+                        }
+                        Err(_) => false,
+                    }
+                };
+                if safe {
+                    clear_bits.push(number);
+                } else {
+                    plan.block(
+                        "mft_record_marked_allocated",
+                        Some(number),
+                        "allocated slot is not a safe zero-filled or unused base record",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    set_bits.sort_unstable();
+    set_bits.dedup();
+    clear_bits.sort_unstable();
+    clear_bits.dedup();
+    if set_bits.is_empty() && clear_bits.is_empty() {
+        return Ok(());
+    }
+    let mut bitmap = volume.mft_bitmap_bytes()?;
+    for number in set_bits {
+        let index = (number / 8) as usize;
+        ensure!(index < bitmap.len(), "MFT bitmap too short");
+        bitmap[index] |= 1 << (number % 8);
+    }
+    for number in clear_bits {
+        let index = (number / 8) as usize;
+        ensure!(index < bitmap.len(), "MFT bitmap too short");
+        bitmap[index] &= !(1 << (number % 8));
+    }
+    let edits = volume.plan_mft_bitmap_edits(&bitmap)?;
+    for (offset, original, replacement) in edits {
+        plan.add_edit(SectorEdit::new(
+            offset,
+            original,
+            replacement,
+            "mft-allocation",
+            "update MFT allocation bitmap bits",
+        ));
+    }
+    Ok(())
+}
+
+fn plan_dirty_flag(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
+    if report.dirty != Some(true) {
+        return Ok(());
+    }
+    let record = volume.file_record(3)?;
+    let info = record
+        .named(VOLUME_INFORMATION, "")?
+        .context("$VOLUME_INFORMATION missing")?;
+    let resident = info.resident.as_ref().context("nonresident volume info")?;
+    let old_flags = u16::from_le_bytes(
+        record.resident(info)?[10..12]
+            .try_into()
+            .context("short volume flags")?,
+    );
+    // The dirty bit is bit 0; 0x0200 is the chkdsk-modified flag observed with it.
+    let new_flags = old_flags & !0x0201;
+    ensure!(
+        new_flags != old_flags,
+        "dirty volume has no recognized dirty flag bits ({old_flags:#06x})"
+    );
+    let start = info.header.record_offset + usize::from(resident.content_offset);
+    let original_record = volume.raw_record(3)?;
+    let mut decoded = record.bytes.clone();
+    decoded[start + 10..start + 12].copy_from_slice(&new_flags.to_le_bytes());
+    protect_record(&mut decoded)?;
+    let ranges = volume.record_ranges(3)?;
+    for edit in split_ranges(
+        &ranges,
+        &original_record,
+        &decoded,
+        "volume-flags",
+        &format!("clear dirty/chkdsk flags {old_flags:#06x} -> {new_flags:#06x}"),
+    ) {
+        plan.add_edit(edit);
+    }
+    Ok(())
+}
+
+fn plan_cluster_bitmap(
+    volume: &mut Volume,
+    report: &Report,
+    claims: &[std::ops::Range<u64>],
+    plan: &mut Plan,
+) -> Result<()> {
+    if !report
+        .finding_counts
+        .contains_key("claimed_clusters_marked_free")
+    {
+        return Ok(());
+    }
+    for blocker in [
+        "invalid_cluster_run",
+        "mft_bitmap_unavailable",
+        "volume_bitmap_unavailable",
+        "invalid_mft_slot",
+    ] {
+        if report.finding_counts.contains_key(blocker) {
+            plan.block(
+                "cluster_bitmap_repair_unavailable",
+                Some(6),
+                format!("cannot safely prove cluster ownership while {blocker} remains"),
+            );
+            return Ok(());
+        }
+    }
+    let (changed, edits) = allocation_repair::plan_bitmap_repair(volume, claims)?;
+    if changed == 0 {
+        return Ok(());
+    }
+    for (offset, original, replacement) in edits {
+        plan.add_edit(SectorEdit::new(
+            offset,
+            original,
+            replacement,
+            "cluster-bitmap",
+            format!("mark {changed} verified clusters allocated"),
+        ));
+    }
+    Ok(())
+}
+
+fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {
+    let handled = [
+        "directory_index_unavailable",
+        "missing index entry",
+        "duplicate index entry",
+        "invalid index reference",
+        "stale reference",
+        "index target has no matching name",
+        "index target marked unused",
+        "MFT allocation mismatch",
+        "index target sequence mismatch",
+        "unreadable index target",
+        "unreadable index target names",
+        "unverified free index target",
+        "incomplete backlink scan",
+        "unsupported directory attribute list",
+        "mft_record_marked_free",
+        "mft_record_marked_allocated",
+        "volume_dirty",
+        "claimed_clusters_marked_free",
+        "mft_mirror_mismatch",
+        "invalid_extension_base",
+        "invalid_file_name_parent",
+    ];
+    for (kind, count) in &report.finding_counts {
+        if *kind == "cross_linked_clusters" {
+            if opts.cross_link_policy == "report" {
+                plan.block(
+                    "cross_linked_clusters",
+                    None,
+                    format!("{count} cross-linked cluster finding(s); use an explicit cross-link policy"),
+                );
+            } else {
+                plan.block(
+                    "cross_link_policy_not_implemented",
+                    None,
+                    format!(
+                        "{count} cross-linked cluster finding(s) need manual review for policy {}",
+                        opts.cross_link_policy
+                    ),
+                );
+            }
+            continue;
+        }
+        if handled.contains(kind) {
+            continue;
+        }
+        plan.block(
+            *kind,
+            None,
+            format!("{count} occurrence(s) have no automatic repair"),
+        );
+    }
+}
+
+fn validate_edits(edits: &mut Vec<SectorEdit>) -> Result<()> {
+    edits.sort_by_key(|edit| edit.offset);
+    let mut previous_end = 0u64;
+    let mut dedup: Vec<SectorEdit> = Vec::new();
+    for edit in edits.drain(..) {
+        ensure!(
+            edit.original.len() == edit.replacement.len() && !edit.replacement.is_empty(),
+            "invalid planned edit length"
+        );
+        let end = edit
+            .offset
+            .checked_add(edit.replacement.len() as u64)
+            .context("edit offset overflow")?;
+        if let Some(prev) = dedup.last() {
+            let prev_end = prev.offset + prev.replacement.len() as u64;
+            if edit.offset < prev_end {
+                // Allow identical overlapping ranges only.
+                ensure!(
+                    prev.offset == edit.offset
+                        && prev.original == edit.original
+                        && prev.replacement == edit.replacement,
+                    "overlapping repair edits at {:#x} and {:#x}",
+                    prev.offset,
+                    edit.offset
+                );
+                continue;
+            }
+        }
+        ensure!(
+            edit.offset >= previous_end || dedup.is_empty(),
+            "unordered edits"
+        );
+        previous_end = end;
+        dedup.push(edit);
+    }
+    *edits = dedup;
+    Ok(())
+}
+
+fn print_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> Result<()> {
+    if opts.json {
+        let mut phases = serde_json::Map::new();
+        for (name, summary) in &plan.phases {
+            phases.insert(
+                name.clone(),
+                json!({
+                    "edits": summary.edits,
+                    "bytes": summary.bytes,
+                    "detail": summary.detail,
+                }),
+            );
+        }
+        let out = json!({
+            "source": source.display().to_string(),
+            "dry_run": !opts.execute,
+            "planned_edits": plan.edits.len(),
+            "planned_bytes": plan.edits.iter().map(|e| e.replacement.len()).sum::<usize>(),
+            "phases": phases,
+            "blocked": plan.blocked,
+            "notes": plan.notes,
+            "preflight": {
+                "volume_serial": format!("{:016x}", report.volume_serial),
+                "dirty": report.dirty,
+                "volume_flags": report.volume_flags,
+                "logfile": report.logfile.state_str(),
+                "finding_counts": report.finding_counts,
+                "allocation_comparison_complete": report.allocation_comparison_complete,
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    println!("NTFS repair plan for {}", source.display());
+    println!(
+        "  serial {:016x}, dirty={:?} flags={:?}, $LogFile={}",
+        report.volume_serial,
+        report.dirty,
+        report.volume_flags,
+        report.logfile.state_str()
+    );
+    if let Some(error) = report.logfile.state_detail() {
+        println!("  logfile: {error}");
+    }
+    for (name, summary) in &plan.phases {
+        println!(
+            "  phase {name}: {} edit(s), {} byte(s) — {}",
+            summary.edits, summary.bytes, summary.detail
+        );
+    }
+    println!("  total planned edits: {}", plan.edits.len());
+    if plan.blocked.is_empty() {
+        println!("  blocked findings: none");
+    } else {
+        println!("  blocked findings: {}", plan.blocked.len());
+        for blocked in &plan.blocked {
+            if let Some(record) = blocked.record {
+                println!("    {} (MFT {}): {}", blocked.kind, record, blocked.detail);
+            } else {
+                println!("    {}: {}", blocked.kind, blocked.detail);
+            }
+        }
+    }
+    if !plan.notes.is_empty() {
+        for note in &plan.notes {
+            println!("  note: {note}");
+        }
+    }
+    if opts.execute {
+        println!("  mode: execute");
+    } else {
+        println!("  mode: dry-run (no writes)");
+    }
+    Ok(())
+}
+
+fn report_result(source: &Path, after: &Report, plan: &Plan, opts: &Options) -> Result<()> {
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "source": source.display().to_string(),
+                "clean": !after.has_findings(),
+                "remaining_finding_counts": after.finding_counts,
+                "remaining_examples": after.findings,
+                "applied_edits": plan.edits.len(),
+                "blocked": plan.blocked,
+            }))?
+        );
+    } else if after.has_findings() {
+        println!("Repair finished with remaining findings:");
+        after.print(false)?;
+    } else {
+        println!("Repair verified clean for {}", source.display());
+    }
+    Ok(())
+}
+
+fn execute_image_copy(source: &Path, output: &Path, plan: &Plan, opts: &Options) -> Result<()> {
+    if let Some(backup) = &opts.backup {
+        let volume = Volume::open(open_source(source)?, false)?;
+        save_backup(
+            backup,
+            &BackupFile {
+                version: BACKUP_VERSION,
+                serial: volume.boot.volume_serial,
+                bytes: volume.size(),
+                edits: plan.edits.clone(),
+            },
+        )?;
+    }
+    let (temporary, mut copy) = image_repair::stage(source, output)?;
+    for edit in &plan.edits {
+        copy.seek(SeekFrom::Start(edit.offset))?;
+        let mut current = vec![0; edit.original.len()];
+        copy.read_exact(&mut current)?;
+        ensure!(
+            current == edit.original,
+            "source image changed at offset {:#x} during repair",
+            edit.offset
+        );
+        copy.seek(SeekFrom::Start(edit.offset))?;
+        copy.write_all(&edit.replacement)?;
+    }
+    copy.sync_all()?;
+    // Verify before publishing; stage a reopen of the temporary copy.
+    let mut verified = Volume::open(copy.try_clone()?, false)?;
+    let (after_check, _) = fsck::inspect(&mut verified)?;
+    if after_check.has_findings() {
+        print_plan(source, &after_check, plan, opts)?;
+        after_check.print(false)?;
+        bail!("repaired image still has findings; refusing to publish");
+    }
+    image_repair::publish(&temporary, output)?;
+    Ok(())
+}
+
+fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
+    let mut target = WriteTarget::open(source)?;
+    if let Some(backup) = &opts.backup {
+        let volume = Volume::open(target.file.try_clone()?, false)?;
+        let backup_file = BackupFile {
+            version: BACKUP_VERSION,
+            serial: volume.boot.volume_serial,
+            bytes: volume.size(),
+            edits: plan.edits.clone(),
+        };
+        let _ = volume;
+        save_backup(backup, &backup_file)?;
+    }
+    let file_len = target.file.metadata()?.len();
+    for edit in &plan.edits {
+        ensure!(
+            edit.offset + edit.replacement.len() as u64 <= file_len,
+            "edit outside target"
+        );
+        target.file.seek(SeekFrom::Start(edit.offset))?;
+        let mut current = vec![0; edit.original.len()];
+        target.file.read_exact(&mut current)?;
+        ensure!(
+            current == edit.original,
+            "target changed at offset {:#x} during repair",
+            edit.offset
+        );
+        target.file.seek(SeekFrom::Start(edit.offset))?;
+        target.file.write_all(&edit.replacement)?;
+    }
+    target.file.sync_all()?;
+    #[cfg(target_os = "macos")]
+    if target.claim.is_some() {
+        crate::macos_disk::sync_device(&target.file)?;
+    }
+    Ok(())
+}
+
+fn save_backup(path: &Path, backup: &BackupFile) -> Result<()> {
+    ensure!(
+        !path.try_exists()?,
+        "backup already exists: {}",
+        path.display()
+    );
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).context("create repair backup")?;
+    serde_json::to_writer(&mut file, backup).context("write repair backup")?;
+    file.sync_all().context("sync repair backup")?;
+    #[cfg(target_os = "macos")]
+    crate::macos_disk::sync_backup(&file)?;
+    Ok(())
+}
+
+pub(crate) fn restore_backup(source: &Path, backup_path: &Path) -> Result<()> {
+    let mut bytes = Vec::new();
+    File::open(backup_path)
+        .context("open repair backup")?
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .context("read repair backup")?;
+    let backup: BackupFile = serde_json::from_slice(&bytes).context("parse repair backup")?;
+    ensure!(
+        backup.version == BACKUP_VERSION,
+        "unsupported repair backup version"
+    );
+    let mut target = WriteTarget::open(source)?;
+    let volume = Volume::open(target.file.try_clone()?, false)?;
+    ensure!(
+        backup.serial == volume.boot.volume_serial && backup.bytes == volume.size(),
+        "backup identity does not match source"
+    );
+    for edit in backup.edits.iter().rev() {
+        target.file.seek(SeekFrom::Start(edit.offset))?;
+        let mut current = vec![0; edit.replacement.len()];
+        target.file.read_exact(&mut current)?;
+        ensure!(
+            current == edit.replacement || current == edit.original,
+            "target bytes at {:#x} match neither original nor replacement",
+            edit.offset
+        );
+        if current != edit.original {
+            target.file.seek(SeekFrom::Start(edit.offset))?;
+            target.file.write_all(&edit.original)?;
+        }
+    }
+    target.file.sync_all()?;
+    Ok(())
+}
+
+struct WriteTarget {
+    file: File,
+    #[cfg(target_os = "macos")]
+    claim: Option<crate::macos_disk::Claim>,
+}
+
+impl WriteTarget {
+    fn open(source: &Path) -> Result<Self> {
+        let path = source_path(source)?;
+        let info = path.metadata()?;
+        #[cfg(not(target_os = "macos"))]
+        ensure!(
+            info.is_file(),
+            "in-place physical device repair requires macOS Disk Arbitration"
+        );
+        #[cfg(target_os = "macos")]
+        let claim = if !info.is_file() {
+            Some(crate::macos_disk::Claim::new(&path)?)
+        } else {
+            None
+        };
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            ensure!(
+                info.dev() == opened.dev()
+                    && info.ino() == opened.ino()
+                    && info.rdev() == opened.rdev(),
+                "source was replaced during open"
+            );
+        }
+        if info.is_file() {
+            file.try_lock().context("lock partition image for repair")?;
+        }
+        Ok(Self {
+            file,
+            #[cfg(target_os = "macos")]
+            claim,
+        })
+    }
+}

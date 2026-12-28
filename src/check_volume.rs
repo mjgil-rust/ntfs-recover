@@ -33,7 +33,7 @@ pub struct Volume {
     overlay: Vec<(u64, Vec<u8>)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Stream {
     runs: Vec<DataRun>,
     mapped: u64,
@@ -727,6 +727,168 @@ impl Volume {
         let mut bytes = vec![0; stream.len() as usize];
         self.read_stream(stream, 0, &mut bytes)?;
         Ok(bytes)
+    }
+
+    pub(crate) fn mft_bitmap_bytes(&self) -> Result<Vec<u8>> {
+        self.allocation
+            .as_ref()
+            .map(|bytes| bytes.clone())
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
+
+    fn split_metadata_edits(
+        ranges: &[(u64, usize)],
+        original: &[u8],
+        replacement: &[u8],
+    ) -> Result<Vec<(u64, Vec<u8>, Vec<u8>)>> {
+        ensure!(
+            original.len() == replacement.len(),
+            "metadata rewrite length mismatch"
+        );
+        let mut cursor = 0usize;
+        let mut edits = Vec::new();
+        for &(offset, length) in ranges {
+            let end = cursor + length;
+            ensure!(end <= original.len(), "metadata range exceeds bytes");
+            if original[cursor..end] != replacement[cursor..end] {
+                edits.push((
+                    offset,
+                    original[cursor..end].to_vec(),
+                    replacement[cursor..end].to_vec(),
+                ));
+            }
+            cursor = end;
+        }
+        ensure!(
+            cursor == original.len(),
+            "metadata ranges do not cover bytes"
+        );
+        Ok(edits)
+    }
+
+    /// Plan byte edits for one named attribute stream of an MFT record.
+    pub(crate) fn plan_attr_bytes_edits(
+        &mut self,
+        record_number: u64,
+        attr_type: u32,
+        attr_name: &str,
+        new_bytes: &[u8],
+    ) -> Result<Vec<(u64, Vec<u8>, Vec<u8>)>> {
+        let record = self.file_record(record_number)?;
+        let attr = record
+            .named(attr_type, attr_name)?
+            .with_context(|| format!("attribute {attr_type:#x} '{attr_name}' missing"))?;
+        if !attr.header.non_resident {
+            let old = record.resident(attr)?.to_vec();
+            ensure!(
+                old.len() == new_bytes.len(),
+                "attribute rewrite length changed"
+            );
+            if old == new_bytes {
+                return Ok(Vec::new());
+            }
+            let resident = attr.resident.as_ref().context("resident header missing")?;
+            let start = attr.header.record_offset + usize::from(resident.content_offset);
+            let original_record = self.raw_record(record_number)?;
+            let mut decoded = record.bytes.clone();
+            decoded[start..start + old.len()].copy_from_slice(new_bytes);
+            protect_record(&mut decoded)?;
+            let ranges = self.record_ranges(record_number)?;
+            return Self::split_metadata_edits(&ranges, &original_record, &decoded);
+        }
+        let stream = Stream::single(&record, attr, &self.boot)?;
+        ensure!(
+            stream.len() == new_bytes.len() as u64,
+            "attribute rewrite length changed"
+        );
+        let mut old = vec![0; new_bytes.len()];
+        self.read_stream(&stream, 0, &mut old)?;
+        if old == new_bytes {
+            return Ok(Vec::new());
+        }
+        let ranges = stream.ranges(u64::from(self.boot.cluster_size), 0, new_bytes.len())?;
+        Self::split_metadata_edits(&ranges, &old, new_bytes)
+    }
+
+    /// Plan edits to the MFT allocation bitmap, including attribute-list extents.
+    pub(crate) fn plan_mft_bitmap_edits(
+        &mut self,
+        new_bytes: &[u8],
+    ) -> Result<Vec<(u64, Vec<u8>, Vec<u8>)>> {
+        let mft = self.mft.clone();
+        let base = self.file_record(0)?;
+        let entries = self.read_mft_attribute_list(&base)?;
+        let base_attr = base.named(ATTR_BITMAP, "")?;
+        let mut extents: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.attr_type == ATTR_BITMAP && entry.name_length == 0)
+            .collect();
+        extents.sort_unstable_by_key(|entry| entry.start_vcn);
+        ensure!(
+            !extents
+                .windows(2)
+                .any(|pair| pair[0].start_vcn == pair[1].start_vcn),
+            "duplicate MFT allocation bitmap extent"
+        );
+        if let Some(entry) = extents.first().filter(|entry| entry.mft_record_number == 0) {
+            ensure!(
+                entry.start_vcn == 0
+                    && entry.mft_reference == base.reference(0)
+                    && base_attr.is_some_and(|attr| attr.header.attribute_id == entry.attribute_id),
+                "incorrect base MFT allocation bitmap reference"
+            );
+            extents.remove(0);
+        }
+        match (base_attr, extents.as_slice()) {
+            (Some(_), []) => self.plan_attr_bytes_edits(0, ATTR_BITMAP, "", new_bytes),
+            (None, [entry]) => {
+                let extension = self.read_mft_extension(&mft, &base, entry)?;
+                let attr = listed_attribute(&extension, entry)?;
+                if !attr.header.non_resident {
+                    return self.plan_attr_bytes_edits(
+                        entry.mft_record_number,
+                        ATTR_BITMAP,
+                        "",
+                        new_bytes,
+                    );
+                }
+                let mut stream = Stream::default();
+                stream.append(&extension, attr, &self.boot)?;
+                stream.complete()?;
+                let old = self.mft_bitmap_bytes()?;
+                ensure!(old.len() == new_bytes.len(), "MFT bitmap length changed");
+                if old == new_bytes {
+                    return Ok(Vec::new());
+                }
+                let ranges =
+                    stream.ranges(u64::from(self.boot.cluster_size), 0, new_bytes.len())?;
+                Self::split_metadata_edits(&ranges, &old, new_bytes)
+            }
+            (base_attr, extents) => {
+                let mut stream = Stream::default();
+                if let Some(attr) = base_attr {
+                    stream.append(&base, attr, &self.boot)?;
+                }
+                for entry in extents {
+                    let extension = self.read_mft_extension(&mft, &base, entry)?;
+                    let attr = listed_attribute(&extension, entry)?;
+                    ensure!(
+                        attr.header.non_resident,
+                        "resident MFT bitmap extent in a multi-extent bitmap"
+                    );
+                    stream.append(&extension, attr, &self.boot)?;
+                }
+                stream.complete()?;
+                let old = self.mft_bitmap_bytes()?;
+                ensure!(old.len() == new_bytes.len(), "MFT bitmap length changed");
+                if old == new_bytes {
+                    return Ok(Vec::new());
+                }
+                let ranges =
+                    stream.ranges(u64::from(self.boot.cluster_size), 0, new_bytes.len())?;
+                Self::split_metadata_edits(&ranges, &old, new_bytes)
+            }
+        }
     }
 
     pub(crate) fn is_mft_extent(&self, number: u64, attr: &Attribute) -> bool {

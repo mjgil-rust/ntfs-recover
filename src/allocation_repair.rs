@@ -130,3 +130,44 @@ fn add_claims(
 pub(crate) fn allocate_byte(old: u8, claimed: u8) -> (u8, u32) {
     (old | claimed, (claimed & !old).count_ones())
 }
+
+/// Plan allocation-bitmap edits without writing (used by repair-all).
+pub(crate) fn plan_bitmap_repair(
+    volume: &mut Volume,
+    claims: &[Range<u64>],
+) -> Result<(u64, Vec<(u64, Vec<u8>, Vec<u8>)>)> {
+    let record = volume.file_record(BITMAP_RECORD)?;
+    let attr = record
+        .named(ATTR_DATA, "")?
+        .context("$Bitmap DATA missing")?;
+    let length = (volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster))
+        .div_ceil(8) as usize;
+    let original = volume.attribute_bytes(&record, attr, u64::MAX)?;
+    ensure!(
+        original.len() >= length,
+        "$Bitmap is too short for the volume"
+    );
+    let mut updated = original.clone();
+    let mut expected = vec![0u8; updated.len()];
+    for claim in claims {
+        let start = usize::try_from(claim.start).context("cluster range overflow")?;
+        let end = usize::try_from(claim.end).context("cluster range overflow")?;
+        ensure!(
+            end <= updated.len() * 8,
+            "cluster claim outside $Bitmap length"
+        );
+        fsck::set_bits(&mut expected, start, end);
+    }
+    let mut changed = 0u64;
+    for (old, claimed) in updated.iter_mut().zip(expected.iter()) {
+        let (new, added) = allocate_byte(*old, *claimed);
+        *old = new;
+        changed += u64::from(added);
+    }
+    let edits = if changed == 0 {
+        Vec::new()
+    } else {
+        volume.plan_attr_bytes_edits(BITMAP_RECORD, ATTR_DATA, "", &updated)?
+    };
+    Ok((changed, edits))
+}

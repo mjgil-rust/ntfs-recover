@@ -17,37 +17,42 @@ use crate::parser::error::read_u16_le;
 const SAMPLES_PER_KIND: u64 = 32;
 const VOLUME_INFORMATION: u32 = 0x70;
 
-#[derive(Serialize)]
-struct Finding {
-    kind: &'static str,
-    record: Option<u64>,
-    detail: String,
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    pub kind: &'static str,
+    pub record: Option<u64>,
+    pub detail: String,
 }
 
 #[derive(Serialize)]
 pub struct Report {
-    volume_serial: u64,
-    volume_flags: Option<u16>,
-    dirty: Option<bool>,
-    logfile: LogReport,
-    mft_slots_checked: u64,
-    directories_checked: u64,
-    volume_clusters: u64,
-    allocation_comparison_complete: bool,
-    finding_counts: BTreeMap<&'static str, u64>,
-    findings: Vec<Finding>,
+    pub(crate) volume_serial: u64,
+    pub(crate) volume_flags: Option<u16>,
+    pub(crate) dirty: Option<bool>,
+    pub(crate) logfile: LogReport,
+    pub(crate) mft_slots_checked: u64,
+    pub(crate) directories_checked: u64,
+    pub(crate) volume_clusters: u64,
+    pub(crate) allocation_comparison_complete: bool,
+    pub(crate) finding_counts: BTreeMap<&'static str, u64>,
+    pub(crate) findings: Vec<Finding>,
+    /// Complete finding list (not truncated to SAMPLES_PER_KIND); not serialized.
+    #[serde(skip)]
+    pub(crate) all_findings: Vec<Finding>,
 }
 
 impl Report {
     fn note(&mut self, kind: &'static str, record: Option<u64>, detail: impl FnOnce() -> String) {
+        let finding = Finding {
+            kind,
+            record,
+            detail: detail(),
+        };
         let count = self.finding_counts.entry(kind).or_default();
         *count += 1;
+        self.all_findings.push(finding.clone());
         if *count <= SAMPLES_PER_KIND {
-            self.findings.push(Finding {
-                kind,
-                record,
-                detail: detail(),
-            });
+            self.findings.push(finding);
         }
     }
 
@@ -118,6 +123,7 @@ pub(crate) fn inspect(volume: &mut Volume) -> Result<(Report, Vec<Range<u64>>)> 
         allocation_comparison_complete: false,
         finding_counts: BTreeMap::new(),
         findings: Vec::new(),
+        all_findings: Vec::new(),
     };
     if let Err(error) = flags {
         report.note("volume_information_unavailable", Some(3), || {
@@ -306,8 +312,10 @@ pub(crate) fn inspect(volume: &mut Volume) -> Result<(Report, Vec<Range<u64>>)> 
 
 impl Report {
     pub(crate) fn require_bitmap_repair_evidence(&self) -> Result<()> {
-        ensure!(self.allocation_comparison_complete && self.volume_flags == Some(0),
-            "cluster ownership is incomplete or NTFS requires journal recovery");
+        ensure!(
+            self.allocation_comparison_complete && self.volume_flags == Some(0),
+            "cluster ownership is incomplete or NTFS requires journal recovery"
+        );
         if let Some(kind) = self.finding_counts.keys().find(|kind| {
             **kind != "claimed_clusters_marked_free" && **kind != "unclaimed_allocated_clusters"
         }) {
@@ -317,12 +325,15 @@ impl Report {
     }
 
     pub(crate) fn has_missing_allocations(&self) -> bool {
-        self.finding_counts.contains_key("claimed_clusters_marked_free")
+        self.finding_counts
+            .contains_key("claimed_clusters_marked_free")
     }
 
     pub(crate) fn require_clean_journal(&self) -> Result<()> {
-        ensure!(matches!(self.logfile.state, LogState::Empty | LogState::Clean),
-            "NTFS journal needs recovery or could not be verified");
+        ensure!(
+            matches!(self.logfile.state, LogState::Empty | LogState::Clean),
+            "NTFS journal needs recovery or could not be verified"
+        );
         Ok(())
     }
 
@@ -341,7 +352,10 @@ impl Report {
                     | "invalid index reference"
                     | "stale reference"
                     | "index target has no matching name"
-            )) && self.findings.iter().all(|finding| finding.record == Some(number)),
+            )) && self
+                .findings
+                .iter()
+                .all(|finding| finding.record == Some(number)),
             "additional filesystem findings prevent a verified directory rebuild"
         );
         Ok(())

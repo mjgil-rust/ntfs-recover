@@ -15,6 +15,8 @@ mod parser;
 #[allow(dead_code)]
 mod rebuilder;
 #[allow(dead_code)]
+mod repair_all;
+mod repair_plan;
 mod repairer;
 #[allow(dead_code)]
 mod scan_cache;
@@ -160,6 +162,53 @@ enum Commands {
         backup: PathBuf,
     },
 
+    /// Plan or execute a full-volume metadata repair (dry-run by default).
+    RepairAll {
+        /// NTFS partition image or unmounted macOS partition device.
+        source: PathBuf,
+        /// Apply the planned repairs (default is a read-only dry run).
+        #[arg(long)]
+        execute: bool,
+        /// Write a verified repaired partition image (regular image source only).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Save original/replacement sectors before an in-place repair.
+        #[arg(long)]
+        backup: Option<PathBuf>,
+        /// In-place mode: skip the backup file (requires --yes-no-backup).
+        #[arg(long)]
+        no_backup: bool,
+        /// Explicitly confirm a no-backup in-place repair.
+        #[arg(long)]
+        yes_no_backup: bool,
+        /// Allow repairing a dirty volume whose $LogFile is filled with 0xff.
+        #[arg(long)]
+        allow_unverified_log: bool,
+        /// Apply planned edits even when some findings remain blocked.
+        #[arg(long)]
+        allow_partial: bool,
+        /// Cross-link policy: report (default), keep-first, quarantine-copy.
+        #[arg(long, default_value = "report")]
+        cross_link_policy: String,
+        /// Bound the number of directory records planned in this run.
+        #[arg(long)]
+        max_records: Option<usize>,
+        /// Refuse to plan/execute more than this many sector edits.
+        #[arg(long)]
+        max_edits: Option<usize>,
+        /// Print the plan/result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore original sectors from a repair-all backup file.
+    RestoreRepair {
+        /// The same NTFS partition image or unmounted macOS partition device.
+        source: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+    },
+
     /// Scan disk for MFT records.
     Scan {
         /// Path to raw device or disk image.
@@ -293,7 +342,12 @@ fn main() -> Result<()> {
             journal_repair::replay(&source, &output)?;
         }
 
-        Commands::Check { source, record, forward_only, json } => {
+        Commands::Check {
+            source,
+            record,
+            forward_only,
+            json,
+        } => {
             let report = directory_index::check(&source, record, forward_only)?;
             report.print(json)?;
             if !report.findings.is_empty() {
@@ -301,15 +355,29 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::RepairIndex { source, record, output } => {
+        Commands::RepairIndex {
+            source,
+            record,
+            output,
+        } => {
             directory_index::repair_copy(&source, record, output.as_deref())?;
         }
 
-        Commands::RebuildIndex { source, record, output } => {
+        Commands::RebuildIndex {
+            source,
+            record,
+            output,
+        } => {
             directory_index::rebuild_copy(&source, record, &output)?;
         }
 
-        Commands::RepairLink { source, record, name, reference, backup } => {
+        Commands::RepairLink {
+            source,
+            record,
+            name,
+            reference,
+            backup,
+        } => {
             link_repair::repair(&source, record, &name, reference, backup.as_deref())?;
         }
 
@@ -317,16 +385,51 @@ fn main() -> Result<()> {
             link_repair::restore(&source, &backup)?;
         }
 
+        Commands::RepairAll {
+            source,
+            execute,
+            output,
+            backup,
+            no_backup,
+            yes_no_backup,
+            allow_unverified_log,
+            allow_partial,
+            cross_link_policy,
+            max_records,
+            max_edits,
+            json,
+        } => {
+            let clean = repair_all::run(
+                &source,
+                &repair_all::Options {
+                    execute,
+                    output,
+                    backup,
+                    no_backup,
+                    yes_no_backup,
+                    allow_unverified_log,
+                    allow_partial,
+                    cross_link_policy,
+                    max_records,
+                    max_edits,
+                    json,
+                },
+            )?;
+            if !clean {
+                std::process::exit(2);
+            }
+        }
+
+        Commands::RestoreRepair { source, backup } => {
+            repair_all::restore_backup(&source, &backup)?;
+        }
+
         Commands::Scan { device } => {
             let device_path = PathBuf::from(&device);
             info!("Starting scan of {}", device_path.display());
 
-            let result = scanner::scan_device(
-                &device_path,
-                &cli.scan_file,
-                cli.cluster_size,
-                cli.threads,
-            )?;
+            let result =
+                scanner::scan_device(&device_path, &cli.scan_file, cli.cluster_size, cli.threads)?;
 
             println!(
                 "\nScan complete: {} MFT records found. Saved to {}",
@@ -387,13 +490,11 @@ fn main() -> Result<()> {
                 info!("Loading existing scan from {}", cli.scan_file.display());
                 scanner::load_scan(&cli.scan_file)?
             } else {
-                info!("No existing scan found, scanning {}...", device_path.display());
-                scanner::scan_device(
-                    &device_path,
-                    &cli.scan_file,
-                    cli.cluster_size,
-                    cli.threads,
-                )?
+                info!(
+                    "No existing scan found, scanning {}...",
+                    device_path.display()
+                );
+                scanner::scan_device(&device_path, &cli.scan_file, cli.cluster_size, cli.threads)?
             };
 
             // Rebuild tree.

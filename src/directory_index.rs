@@ -24,9 +24,9 @@ const INDEX_NAME: &str = "$I30";
 const BITMAP_LIMIT: u64 = 16 * 1024 * 1024;
 
 mod rebuild;
-pub(crate) use rebuild::rebuild_copy;
 #[cfg(test)]
 pub(crate) use rebuild::leaf_ranges;
+pub(crate) use rebuild::{collect_all_keys, plan_rebuild_index, rebuild_copy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Name {
