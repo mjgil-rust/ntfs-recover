@@ -130,9 +130,46 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     if let Some(error) = volume.allocation_issue() {
         bail!("cannot repair without a valid MFT allocation bitmap: {error:#}");
     }
-    let (report, claims) = fsck::inspect(&mut volume)?;
-    let mut plan = Plan::default();
+    let (mut report, mut claims) = fsck::inspect(&mut volume)?;
 
+    let replay_action = crate::journal_repair::replay_action(
+        report.logfile.state,
+        report.volume_flags.unwrap_or(0),
+    );
+    if matches!(replay_action, crate::journal_repair::Action::Replay) {
+        if !opts.execute {
+            let mut plan = Plan::default();
+            plan.notes
+                .push("pending NTFS journal replay: --execute will run ntfsrecover first".into());
+            print_plan(source, &report, &plan, opts)?;
+            return Ok(false);
+        }
+        if opts.output.is_none() {
+            ensure!(
+                opts.no_backup && opts.yes_no_backup,
+                "in-place journal replay requires --no-backup --yes-no-backup (ntfsrecover writes are not sector-prebacked), or use --output for image mode"
+            );
+            drop(volume);
+            crate::journal_repair::replay_in_place(source)?;
+            volume = Volume::open(open_source(source)?, false)?;
+            (report, claims) = fsck::inspect(&mut volume)?;
+        } else {
+            return execute_image_with_replay(source, opts.output.as_ref().unwrap(), opts);
+        }
+    }
+
+    let plan = build_plan(source, &mut volume, &report, &claims, opts)?;
+    finish_plan(source, &report, &plan, opts)
+}
+
+fn build_plan(
+    source: &Path,
+    volume: &mut Volume,
+    report: &Report,
+    claims: &[std::ops::Range<u64>],
+    opts: &Options,
+) -> Result<Plan> {
+    let mut plan = Plan::default();
     let log_empty_ff =
         report.logfile.state == LogState::Empty && report.logfile.detail.contains("0xff");
     if !matches!(report.logfile.state, LogState::Empty | LogState::Clean) {
@@ -150,20 +187,18 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     }
 
     if plan.blocked.is_empty() {
-        plan_extension_bases(&mut volume, &report, &mut plan)?;
-        plan_parent_references(&mut volume, &report, &mut plan)?;
-        plan_directory_indexes(&mut volume, &report, opts, &mut plan)?;
-        plan_mft_allocation(&mut volume, &report, opts, &mut plan)?;
-        plan_dirty_flag(&mut volume, &report, &mut plan)?;
-        plan_cluster_bitmap(&mut volume, &report, &claims, opts, &mut plan)?;
-        plan_cross_links(&mut volume, &report, opts, &mut plan)?;
-        plan_unhandled(&report, opts, &mut plan);
+        plan_extension_bases(volume, report, &mut plan)?;
+        plan_parent_references(volume, report, &mut plan)?;
+        plan_directory_indexes(volume, report, opts, &mut plan)?;
+        plan_mft_allocation(volume, report, opts, &mut plan)?;
+        plan_dirty_flag(volume, report, &mut plan)?;
+        let extra_claims = plan_cross_links(volume, report, opts, claims, &mut plan)?;
+        plan_cluster_bitmap(volume, report, claims, &extra_claims, opts, &mut plan)?;
+        plan_unhandled(report, opts, &mut plan);
         validate_edits(&mut plan.edits)?;
         plan_mirror_sync(source, &mut plan)?;
         validate_edits(&mut plan.edits)?;
     }
-
-    // Validate edits do not overlap before any execution.
     validate_edits(&mut plan.edits)?;
     if let Some(limit) = opts.max_edits {
         ensure!(
@@ -172,12 +207,14 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
             plan.edits.len()
         );
     }
+    Ok(plan)
+}
 
+fn finish_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> Result<bool> {
     if !opts.execute {
-        print_plan(source, &report, &plan, opts)?;
+        print_plan(source, report, plan, opts)?;
         return Ok(plan.blocked.is_empty());
     }
-
     if !plan.blocked.is_empty() && !opts.allow_partial {
         bail!(
             "repair has {} blocked finding(s); resolve them or pass --allow-partial",
@@ -185,20 +222,73 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
         );
     }
     if plan.edits.is_empty() {
-        print_plan(source, &report, &plan, opts)?;
+        print_plan(source, report, plan, opts)?;
         return Ok(plan.blocked.is_empty());
     }
-
     if let Some(output) = &opts.output {
-        execute_image_copy(source, output, &plan, opts)?;
+        execute_image_copy(source, output, plan, opts)?;
         let after = fsck::check(output)?;
-        report_result(output, &after, &plan, opts)?;
+        report_result(output, &after, plan, opts)?;
         return Ok(!after.has_findings());
     }
-
-    execute_in_place(source, &plan, opts)?;
+    execute_in_place(source, plan, opts)?;
     let after = fsck::check(source)?;
-    report_result(source, &after, &plan, opts)?;
+    report_result(source, &after, plan, opts)?;
+    Ok(!after.has_findings())
+}
+
+fn execute_image_with_replay(source: &Path, output: &Path, opts: &Options) -> Result<bool> {
+    let (temporary, copy) = image_repair::stage(source, output)?;
+    copy.sync_all()?;
+    drop(copy);
+    crate::journal_repair::replay_file(&temporary.0)?;
+    let mut volume = Volume::open(open_source(&temporary.0)?, false)?;
+    let (report, claims) = fsck::inspect(&mut volume)?;
+    let plan = build_plan(&temporary.0, &mut volume, &report, &claims, opts)?;
+    if !plan.blocked.is_empty() && !opts.allow_partial {
+        bail!(
+            "repair has {} blocked finding(s); resolve them or pass --allow-partial",
+            plan.blocked.len()
+        );
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&temporary.0)?;
+    for edit in &plan.edits {
+        file.seek(SeekFrom::Start(edit.offset))?;
+        let mut current = vec![0; edit.original.len()];
+        file.read_exact(&mut current)?;
+        ensure!(
+            current == edit.original,
+            "staged image changed at offset {:#x} during repair",
+            edit.offset
+        );
+        file.seek(SeekFrom::Start(edit.offset))?;
+        file.write_all(&edit.replacement)?;
+    }
+    file.sync_all()?;
+    let mut verified = Volume::open(file.try_clone()?, false)?;
+    let (after_check, _) = fsck::inspect(&mut verified)?;
+    if after_check.has_findings() {
+        print_plan(source, &after_check, &plan, opts)?;
+        after_check.print(false)?;
+        bail!("repaired image still has findings; refusing to publish");
+    }
+    if let Some(backup) = &opts.backup {
+        save_backup(
+            backup,
+            &BackupFile {
+                version: BACKUP_VERSION,
+                serial: verified.boot.volume_serial,
+                bytes: verified.size(),
+                edits: plan.edits.clone(),
+            },
+        )?;
+    }
+    image_repair::publish(&temporary, output)?;
+    let after = fsck::check(output)?;
+    report_result(output, &after, &plan, opts)?;
     Ok(!after.has_findings())
 }
 
@@ -638,6 +728,7 @@ fn plan_cluster_bitmap(
     volume: &mut Volume,
     report: &Report,
     claims: &[std::ops::Range<u64>],
+    extra_claims: &[std::ops::Range<u64>],
     opts: &Options,
     plan: &mut Plan,
 ) -> Result<()> {
@@ -647,7 +738,7 @@ fn plan_cluster_bitmap(
     let has_unclaimed = report
         .finding_counts
         .contains_key("unclaimed_allocated_clusters");
-    if !has_missing && !has_unclaimed {
+    if !has_missing && !has_unclaimed && extra_claims.is_empty() {
         return Ok(());
     }
     for blocker in [
@@ -692,11 +783,13 @@ fn plan_cluster_bitmap(
             );
         }
     }
-    let (changed, edits) = allocation_repair::plan_bitmap_update(
-        volume,
-        if has_missing { claims } else { &[] },
-        &clear,
-    )?;
+    let mut all_claims: Vec<std::ops::Range<u64>> = Vec::new();
+    if has_missing {
+        all_claims.extend(claims.iter().cloned());
+    }
+    all_claims.extend(extra_claims.iter().cloned());
+    all_claims.sort_unstable_by_key(|range| range.start);
+    let (changed, edits) = allocation_repair::plan_bitmap_update(volume, &all_claims, &clear)?;
     if changed == 0 {
         return Ok(());
     }
@@ -733,14 +826,15 @@ fn plan_cross_links(
     volume: &mut Volume,
     report: &Report,
     opts: &Options,
+    claims: &[std::ops::Range<u64>],
     plan: &mut Plan,
-) -> Result<()> {
+) -> Result<Vec<std::ops::Range<u64>>> {
     let count = *report
         .finding_counts
         .get("cross_linked_clusters")
         .unwrap_or(&0);
     if count == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if opts.cross_link_policy == "report" {
         plan.block(
@@ -748,21 +842,26 @@ fn plan_cross_links(
             None,
             format!("{count} cross-linked cluster finding(s); use an explicit cross-link policy"),
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
-    if opts.cross_link_policy == "quarantine-copy" {
-        plan.block(
-            "cross_link_policy_not_implemented",
-            None,
-            format!(
-                "{count} cross-linked cluster finding(s): quarantine-copy is not implemented; use keep-first or report"
-            ),
-        );
-        return Ok(());
-    }
+    let quarantine = opts.cross_link_policy == "quarantine-copy";
 
     // keep-first: the earlier claim keeps the clusters; the later claim's
     // overlapping ranges become sparse holes.
+    // quarantine-copy: move the later claim's overlapping data to newly
+    // allocated free clusters and mark those clusters in $Bitmap.
+    let mut bitmap = if quarantine {
+        let record = volume.file_record(6)?;
+        let attr = record
+            .named(ATTR_DATA, "")?
+            .context("$Bitmap DATA missing")?;
+        Some(volume.attribute_bytes(&record, attr, u64::MAX)?)
+    } else {
+        None
+    };
+    let cluster_count = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
+    let cluster_size = u64::from(volume.boot.cluster_size);
+    let mut extra_claims: Vec<std::ops::Range<u64>> = Vec::new();
     let mut edits_by_record: BTreeMap<u64, BTreeMap<u16, Vec<std::ops::Range<u64>>>> =
         BTreeMap::new();
     for finding in &report.all_findings {
@@ -785,6 +884,55 @@ fn plan_cross_links(
             .or_default()
             .push(start..end);
     }
+    let mut quarantine_allocations: BTreeMap<u64, BTreeMap<u16, Vec<(std::ops::Range<u64>, u64)>>> =
+        BTreeMap::new();
+    if quarantine {
+        let bitmap = bitmap.as_mut().unwrap();
+        for (record_number, attrs) in &edits_by_record {
+            for (attr_id, ranges) in attrs {
+                for range in ranges {
+                    let count = range.end - range.start;
+                    let Some(start_cluster) =
+                        find_free_cluster_run(bitmap, cluster_count, claims, count)?
+                    else {
+                        plan.block(
+                            "cross_linked_clusters",
+                            Some(*record_number),
+                            format!(
+                                "quarantine-copy could not find {count} contiguous free cluster(s) for attribute {attr_id}"
+                            ),
+                        );
+                        continue;
+                    };
+                    // Mark the new clusters allocated in the working $Bitmap.
+                    for cluster in start_cluster..start_cluster + count {
+                        bitmap[(cluster / 8) as usize] |= 1 << (cluster % 8);
+                    }
+                    let mut old_bytes = vec![0; (count * cluster_size) as usize];
+                    volume.read_at(range.start * cluster_size, &mut old_bytes)?;
+                    let mut new_original = vec![0; old_bytes.len()];
+                    volume.read_at(start_cluster * cluster_size, &mut new_original)?;
+                    plan.add_edit(SectorEdit::new(
+                        start_cluster * cluster_size,
+                        new_original,
+                        old_bytes,
+                        "cross-link-copy",
+                        format!(
+                            "copy MFT {record_number} attribute {attr_id} cluster range to quarantine clusters"
+                        ),
+                    ));
+                    extra_claims.push(start_cluster..start_cluster + count);
+                    quarantine_allocations
+                        .entry(*record_number)
+                        .or_default()
+                        .entry(*attr_id)
+                        .or_default()
+                        .push((range.clone(), start_cluster));
+                }
+            }
+        }
+    }
+
     for (record_number, attrs) in edits_by_record {
         let record = match volume.file_record(record_number) {
             Ok(record) => record,
@@ -837,6 +985,11 @@ fn plan_cross_links(
                 }
             };
             ranges.sort_unstable_by_key(|range| range.start);
+            let allocated_ranges: Vec<(std::ops::Range<u64>, u64)> = quarantine_allocations
+                .get(&record_number)
+                .and_then(|map| map.get(&attr_id))
+                .cloned()
+                .unwrap_or_default();
             let mut new_runs = Vec::new();
             for run in runs {
                 if run.is_sparse {
@@ -861,14 +1014,40 @@ fn plan_cross_links(
                             },
                         );
                     }
-                    push_run(
-                        &mut new_runs,
-                        DataRun {
-                            cluster_offset: 0,
-                            cluster_count: end - start,
-                            is_sparse: true,
-                        },
-                    );
+                    if quarantine {
+                        if let Some((_, replacement)) =
+                            allocated_ranges.iter().find(|(range, _)| {
+                                range.start == overlap.start && range.end == overlap.end
+                            })
+                        {
+                            push_run(
+                                &mut new_runs,
+                                DataRun {
+                                    cluster_offset: *replacement,
+                                    cluster_count: end - start,
+                                    is_sparse: false,
+                                },
+                            );
+                        } else {
+                            push_run(
+                                &mut new_runs,
+                                DataRun {
+                                    cluster_offset: 0,
+                                    cluster_count: end - start,
+                                    is_sparse: true,
+                                },
+                            );
+                        }
+                    } else {
+                        push_run(
+                            &mut new_runs,
+                            DataRun {
+                                cluster_offset: 0,
+                                cluster_count: end - start,
+                                is_sparse: true,
+                            },
+                        );
+                    }
                     cursor = end;
                 }
                 if cursor < run_end {
@@ -908,7 +1087,41 @@ fn plan_cross_links(
             plan.add_edit(edit);
         }
     }
-    Ok(())
+    Ok(extra_claims)
+}
+
+fn find_free_cluster_run(
+    bitmap: &[u8],
+    cluster_count: u64,
+    claims: &[std::ops::Range<u64>],
+    needed: u64,
+) -> Result<Option<u64>> {
+    if needed == 0 || needed > cluster_count {
+        return Ok(None);
+    }
+    let mut run_start = None;
+    let mut run_len = 0u64;
+    for cluster in 0..cluster_count {
+        let allocated = bitmap
+            .get((cluster / 8) as usize)
+            .is_some_and(|byte| byte & (1 << (cluster % 8)) != 0);
+        let claimed = claims
+            .iter()
+            .any(|range| cluster >= range.start && cluster < range.end);
+        if !allocated && !claimed {
+            if run_start.is_none() {
+                run_start = Some(cluster);
+            }
+            run_len += 1;
+            if run_len == needed {
+                return Ok(run_start);
+            }
+        } else {
+            run_start = None;
+            run_len = 0;
+        }
+    }
+    Ok(None)
 }
 
 fn push_run(runs: &mut Vec<DataRun>, run: DataRun) {

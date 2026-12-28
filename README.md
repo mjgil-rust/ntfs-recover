@@ -114,10 +114,13 @@ rust-ntfs-recover repair-all /dev/rdiskNsM --execute --no-backup --yes-no-backup
     --allow-unverified-log
 
 # Resolve cross-linked clusters by keeping the earlier claim and turning the
-# later claim's overlapping ranges into sparse holes; optionally release
+# later claim's overlapping ranges into sparse holes (or move the later claim
+# to newly allocated free clusters with quarantine-copy); optionally release
 # allocated clusters with no metadata owner.
 rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
     --cross-link-policy keep-first --release-unclaimed
+rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
+    --cross-link-policy quarantine-copy
 ```
 
 `repair-all` plans and executes safe metadata phases in order:
@@ -125,16 +128,20 @@ rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
 - `$MFTMirr` synchronization with primary MFT records
 - invalid MFT extension base-reference repair (when one live base is proven)
 - `FILE_NAME` parent sequence/reference repair (when the parent directory is proven)
-- directory index rebuilds (stale/missing/duplicate/name-mismatch entries) for all affected directories, using one MFT name scan
+- directory index rebuilds (stale/missing/duplicate/name-mismatch entries) for all affected directories, using one MFT name scan, including extents stored in `$ATTRIBUTE_LIST` extension records
 - MFT allocation bitmap updates for live records marked free and empty/unused slots marked allocated
 - dirty/chkdsk volume flag clearing (with `--allow-unverified-log` when `$LogFile` is 0xff)
 - cluster bitmap repairs marking proven ownership allocated; unclaimed allocated
   clusters are cleared only with explicit `--release-unclaimed`
 - cross-linked clusters with `--cross-link-policy keep-first` (the earlier claim
-  keeps the clusters; overlapping ranges in the later claim become sparse)
+  keeps the clusters; overlapping ranges in the later claim become sparse) or
+  `quarantine-copy` (copy the later claim's overlapping clusters to newly
+  allocated free clusters and update its run list)
+- pending `$LogFile` replay: `--execute` on an image copy or unmounted device
+  runs `ntfsrecover` first (in-place replay requires `--no-backup --yes-no-backup`)
 
-Unsupported findings (directory index extents in attribute lists, `quarantine-copy`
-cross-link policy, and other unrepairable metadata) are listed as blocked; execute refuses to proceed unless `--allow-partial` is supplied. A
+Unsupported findings (invalid MFT slots/file names, invalid cluster runs,
+unavailable metadata, and other unrepairable metadata) are listed as blocked; execute refuses to proceed unless `--allow-partial` is supplied. A
 repaired image is published only after a full `fsck --check` passes. In-place
 device execution requires an unmounted macOS partition claimed through Disk
 Arbitration; `--no-backup` requires explicit `--yes-no-backup` confirmation.

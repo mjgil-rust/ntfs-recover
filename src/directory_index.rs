@@ -13,8 +13,10 @@ use crate::check_volume::{
     bit, open_source, protect_record, strict_fixups, Record, Stream, Volume, ATTR_BITMAP,
     RECORD_MASK,
 };
-use crate::parser::attribute_list::parse_attribute_list;
-use crate::parser::attributes::{ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME};
+use crate::parser::attribute_list::{
+    parse_attribute_list, parse_attribute_list_strict, AttrListEntry,
+};
+use crate::parser::attributes::{Attribute, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME};
 use crate::parser::data_runs::decode_data_runs_strict;
 use crate::parser::error::{read_u16_le, read_u32_le, read_u64_le};
 
@@ -220,7 +222,7 @@ struct LeafEdit {
     original: Vec<u8>,
     decoded: Vec<u8>,
     physical_ranges: Vec<(u64, usize)>,
-    allocation_attribute: Option<u16>,
+    allocation_owner: Option<(u64, u16)>,
     collapse: Option<CollapseLeaf>,
 }
 
@@ -228,6 +230,216 @@ struct CollapseLeaf {
     terminal: usize,
     bitmap_byte: usize,
     bitmap_mask: u8,
+}
+
+pub(crate) struct ResolvedIndex {
+    pub root_data: Vec<u8>,
+    pub root_record: u64,
+    pub root_attr_offset: usize,
+    pub root_content_offset: usize,
+    pub allocation: Option<Stream>,
+    pub allocation_owner: Option<(u64, u16)>,
+    pub bitmap: Option<Vec<u8>>,
+    pub bitmap_resident: Option<(u64, usize, usize, usize)>,
+}
+
+fn attr_name_matches(record: &Record, attr: &Attribute, name: &str) -> bool {
+    let length = usize::from(attr.header.name_length);
+    if name.len() != length {
+        return false;
+    }
+    if length == 0 {
+        return true;
+    }
+    let start = attr.header.record_offset + usize::from(attr.header.name_offset);
+    if start + length * 2 > record.bytes.len() {
+        return false;
+    }
+    name.encode_utf16().enumerate().all(|(i, unit)| {
+        let pos = start + i * 2;
+        u16::from_le_bytes([record.bytes[pos], record.bytes[pos + 1]]) == unit
+    })
+}
+
+fn attr_start_vcn(attr: &Attribute) -> u64 {
+    attr.non_resident
+        .as_ref()
+        .map(|nonresident| nonresident.start_vcn)
+        .unwrap_or(0)
+}
+
+fn fetch_listed_attribute(
+    volume: &mut Volume,
+    directory: &Record,
+    number: u64,
+    entry: &AttrListEntry,
+) -> Result<(Record, Attribute)> {
+    let target_number = entry.mft_record_number;
+    let record = volume
+        .file_record(target_number)
+        .with_context(|| format!("read attribute-list target MFT {target_number}"))?;
+    ensure!(
+        record.header.is_in_use() && record.reference(target_number) == entry.mft_reference,
+        "attribute-list target MFT {target_number} reference mismatch"
+    );
+    if target_number != number {
+        ensure!(
+            record.header.base_record_reference == directory.reference(number),
+            "attribute-list target MFT {target_number} has wrong base reference"
+        );
+    }
+    let matches: Vec<Attribute> = record
+        .attrs
+        .iter()
+        .filter(|attr| {
+            attr.header.attr_type == entry.attr_type
+                && attr.header.attribute_id == entry.attribute_id
+                && usize::from(attr.header.name_length) == usize::from(entry.name_length)
+                && attr_start_vcn(attr) == entry.start_vcn
+                && attr_name_matches(&record, attr, INDEX_NAME)
+        })
+        .cloned()
+        .collect();
+    ensure!(
+        matches.len() == 1,
+        "attribute-list extent for type {:#x} ID {} in MFT {target_number} is missing or ambiguous",
+        entry.attr_type,
+        entry.attribute_id
+    );
+    Ok((record, matches.into_iter().next().unwrap()))
+}
+
+/// Resolve a directory's `$I30` root, allocation stream, and bitmap, following
+/// `$ATTRIBUTE_LIST` extents when present.
+pub(crate) fn resolve_index_attributes(
+    volume: &mut Volume,
+    directory: &Record,
+    number: u64,
+) -> Result<ResolvedIndex> {
+    let entries = if let Some(list_attr) = directory.named(ATTR_ATTRIBUTE_LIST, "")? {
+        let bytes = volume.attribute_bytes(directory, list_attr, BITMAP_LIMIT)?;
+        parse_attribute_list_strict(&bytes).context("parse directory attribute list")?
+    } else {
+        Vec::new()
+    };
+
+    let (root_data, root_record, root_attr_offset, root_content_offset, _root_content_len) =
+        if let Some(attr) = directory.named(INDEX_ROOT, INDEX_NAME)? {
+            let resident = attr.resident.as_ref().context("nonresident INDEX_ROOT")?;
+            (
+                directory.resident(attr)?.to_vec(),
+                number,
+                attr.header.record_offset,
+                usize::from(resident.content_offset),
+                resident.content_length as usize,
+            )
+        } else {
+            let entry = entries
+                .iter()
+                .find(|entry| {
+                    entry.attr_type == INDEX_ROOT && entry.name_length as usize == INDEX_NAME.len()
+                })
+                .context("directory has no resident $I30 INDEX_ROOT")?;
+            let (record, attr) = fetch_listed_attribute(volume, directory, number, entry)?;
+            let resident = attr.resident.as_ref().context("nonresident INDEX_ROOT")?;
+            (
+                record.resident(&attr)?.to_vec(),
+                entry.mft_record_number,
+                attr.header.record_offset,
+                usize::from(resident.content_offset),
+                resident.content_length as usize,
+            )
+        };
+
+    let mut allocation_extents: std::collections::BTreeMap<u64, (u64, u16, Record, Attribute)> =
+        std::collections::BTreeMap::new();
+    if let Some(attr) = directory.named(INDEX_ALLOCATION, INDEX_NAME)? {
+        ensure!(attr.header.non_resident, "resident INDEX_ALLOCATION");
+        let base = volume.file_record(number)?;
+        allocation_extents.insert(
+            attr_start_vcn(attr),
+            (number, attr.header.attribute_id, base, attr.clone()),
+        );
+    }
+    for entry in entries.iter().filter(|entry| {
+        entry.attr_type == INDEX_ALLOCATION && entry.name_length as usize == INDEX_NAME.len()
+    }) {
+        let (record, attr) = fetch_listed_attribute(volume, directory, number, entry)?;
+        ensure!(attr.header.non_resident, "resident INDEX_ALLOCATION extent");
+        let start = attr_start_vcn(&attr);
+        if let Some(existing) = allocation_extents.get(&start) {
+            ensure!(
+                existing.0 == entry.mft_record_number && existing.1 == attr.header.attribute_id,
+                "duplicate INDEX_ALLOCATION extent at VCN {start}"
+            );
+        } else {
+            allocation_extents.insert(
+                start,
+                (
+                    entry.mft_record_number,
+                    attr.header.attribute_id,
+                    record,
+                    attr,
+                ),
+            );
+        }
+    }
+    let mut allocation = None;
+    let mut allocation_owner = None;
+    if !allocation_extents.is_empty() {
+        let mut stream = Stream::default();
+        for (start_vcn, (record_number, attr_id, record, attr)) in &allocation_extents {
+            ensure!(
+                *start_vcn == stream.len() / u64::from(volume.boot.cluster_size)
+                    || *start_vcn == 0 && stream.len() == 0,
+                "INDEX_ALLOCATION extents are not contiguous at VCN {start_vcn}"
+            );
+            stream.append(record, attr, &volume.boot)?;
+            if allocation_owner.is_none() {
+                allocation_owner = Some((*record_number, *attr_id));
+            }
+        }
+        stream.complete()?;
+        allocation = Some(stream);
+    }
+
+    let mut bitmap = None;
+    let mut bitmap_resident = None;
+    if let Some(attr) = directory.named(ATTR_BITMAP, INDEX_NAME)? {
+        bitmap = Some(volume.attribute_bytes(directory, attr, BITMAP_LIMIT)?);
+        if let Some(resident) = &attr.resident {
+            bitmap_resident = Some((
+                number,
+                attr.header.record_offset,
+                usize::from(resident.content_offset),
+                resident.content_length as usize,
+            ));
+        }
+    } else if let Some(entry) = entries.iter().find(|entry| {
+        entry.attr_type == ATTR_BITMAP && entry.name_length as usize == INDEX_NAME.len()
+    }) {
+        let (record, attr) = fetch_listed_attribute(volume, directory, number, entry)?;
+        bitmap = Some(volume.attribute_bytes(&record, &attr, BITMAP_LIMIT)?);
+        if let Some(resident) = &attr.resident {
+            bitmap_resident = Some((
+                entry.mft_record_number,
+                attr.header.record_offset,
+                usize::from(resident.content_offset),
+                resident.content_length as usize,
+            ));
+        }
+    }
+
+    Ok(ResolvedIndex {
+        root_data,
+        root_record,
+        root_attr_offset,
+        root_content_offset,
+        allocation,
+        allocation_owner,
+        bitmap,
+        bitmap_resident,
+    })
 }
 
 pub fn check(path: &Path, number: u64, forward_only: bool) -> Result<Report> {
@@ -253,10 +465,8 @@ fn inspect(
             && directory.header.is_base_record(),
         "MFT record {number} is not a live directory"
     );
-    let root_attr = directory
-        .named(INDEX_ROOT, INDEX_NAME)?
-        .context("directory has no resident $I30 INDEX_ROOT")?;
-    let root_data = directory.resident(root_attr)?;
+    let resolved = resolve_index_attributes(volume, &directory, number)?;
+    let root_data = &resolved.root_data;
     let index_size = volume.boot.index_record_size;
     ensure!(
         read_u32_le(root_data, 0)? == ATTR_FILE_NAME
@@ -264,15 +474,8 @@ fn inspect(
             && read_u32_le(root_data, 8)? == index_size,
         "invalid $I30 INDEX_ROOT type or geometry"
     );
-    let root_offset = root_attr.header.record_offset
-        + usize::from(
-            root_attr
-                .resident
-                .as_ref()
-                .context("nonresident INDEX_ROOT")?
-                .content_offset,
-        )
-        + 16;
+    let root_offset = resolved.root_attr_offset + resolved.root_content_offset + 16;
+    let root_editable = resolved.root_record == number;
     let mut root = Node::parse(root_data.get(16..).context("truncated INDEX_ROOT")?)
         .context("invalid $I30 INDEX_ROOT")?;
     let mut inspection = Inspection {
@@ -310,9 +513,15 @@ fn inspect(
     )?;
     let sole_root_child = root.entries.is_empty() && root.children.len() == 1;
     let root_first = read_u32_le(root_data, 16)? as usize;
-    let allocation = directory.named(INDEX_ALLOCATION, INDEX_NAME)?;
-    let bitmap = directory.named(ATTR_BITMAP, INDEX_NAME)?;
-    if repair_reserved.is_some() && root.children.is_empty() && !root_stale.is_empty() {
+    let allocation = resolved.allocation;
+    let bitmap = resolved.bitmap;
+    let allocation_owner = resolved.allocation_owner;
+    let bitmap_resident = resolved.bitmap_resident;
+    if repair_reserved.is_some()
+        && root_editable
+        && root.children.is_empty()
+        && !root_stale.is_empty()
+    {
         inspection.edits.push(LeafEdit {
             node_offset: root_offset,
             node_end: root.end,
@@ -320,14 +529,12 @@ fn inspect(
             original: volume.raw_record(number)?,
             decoded: directory.bytes.clone(),
             physical_ranges: volume.record_ranges(number)?,
-            allocation_attribute: None,
+            allocation_owner: None,
             collapse: None,
         });
     }
     match (allocation, bitmap) {
-        (Some(allocation), Some(bitmap_attr)) => {
-            let blocks = Stream::single(&directory, allocation, &volume.boot)?;
-            let bitmap = volume.attribute_bytes(&directory, bitmap_attr, BITMAP_LIMIT)?;
+        (Some(blocks), Some(bitmap)) => {
             let allocated = bitmap
                 .iter()
                 .map(|byte| byte.count_ones() as usize)
@@ -402,27 +609,35 @@ fn inspect(
                                 offset,
                                 index_size as usize,
                             )?,
-                            allocation_attribute: Some(allocation.header.attribute_id),
+                            allocation_owner,
                             collapse: None,
                         });
-                    } else if sole_root_child && root_first + 24 == root.end && allocated == 1 {
-                        if let Some(bitmap_data) = &bitmap_attr.resident {
-                            inspection.edits.push(LeafEdit {
-                                node_offset: root_offset,
-                                node_end: root.end,
-                                stale,
-                                original: volume.raw_record(number)?,
-                                decoded: directory.bytes.clone(),
-                                physical_ranges: volume.record_ranges(number)?,
-                                allocation_attribute: None,
-                                collapse: Some(CollapseLeaf {
-                                    terminal: root_first,
-                                    bitmap_byte: bitmap_attr.header.record_offset
-                                        + usize::from(bitmap_data.content_offset)
-                                        + (slot / 8) as usize,
-                                    bitmap_mask: 1 << (slot % 8),
-                                }),
-                            });
+                    } else if sole_root_child
+                        && root_editable
+                        && root_first + 24 == root.end
+                        && allocated == 1
+                    {
+                        if let Some((bitmap_record, attr_offset, content_offset, _)) =
+                            bitmap_resident
+                        {
+                            if bitmap_record == number {
+                                inspection.edits.push(LeafEdit {
+                                    node_offset: root_offset,
+                                    node_end: root.end,
+                                    stale,
+                                    original: volume.raw_record(number)?,
+                                    decoded: directory.bytes.clone(),
+                                    physical_ranges: volume.record_ranges(number)?,
+                                    allocation_owner: None,
+                                    collapse: Some(CollapseLeaf {
+                                        terminal: root_first,
+                                        bitmap_byte: attr_offset
+                                            + content_offset
+                                            + (slot / 8) as usize,
+                                        bitmap_mask: 1 << (slot % 8),
+                                    }),
+                                });
+                            }
                         }
                     }
                 }
@@ -439,15 +654,6 @@ fn inspect(
             "index child without allocation and bitmap"
         ),
         _ => bail!("index allocation and bitmap must be present together"),
-    }
-
-    if directory.named(ATTR_ATTRIBUTE_LIST, "")?.is_some() {
-        inspection.report.findings.push(Finding {
-            kind: "unsupported directory attribute list",
-            name: None,
-            reference: Some(parent),
-            detail: "additional directory index extents may be present".into(),
-        });
     }
 
     if let Some(expected) = expected {
@@ -1077,9 +1283,9 @@ pub(crate) fn plan_link_repair(
                 return Ok(());
             }
             for attr in record.attrs.iter().filter(|attr| attr.header.non_resident) {
-                let owner = match edit.allocation_attribute {
-                    Some(id) => {
-                        child == number
+                let owner = match edit.allocation_owner {
+                    Some((record_number, id)) => {
+                        child == record_number
                             && attr.header.attr_type == INDEX_ALLOCATION
                             && attr.header.attribute_id == id
                     }
@@ -1142,7 +1348,7 @@ pub(crate) fn verify_link_repair(
 }
 
 // Check that no unrelated attribute claims the physical bytes in the edit.
-fn verify_exclusive_runs(volume: &mut Volume, directory: u64, edit: &LeafEdit) -> Result<()> {
+fn verify_exclusive_runs(volume: &mut Volume, _directory: u64, edit: &LeafEdit) -> Result<()> {
     let mft_reference = volume.record(0)?.reference(0);
     let cluster = u64::from(volume.boot.cluster_size);
     let cluster_count = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
@@ -1153,9 +1359,9 @@ fn verify_exclusive_runs(volume: &mut Volume, directory: u64, edit: &LeafEdit) -
         }
         let checked: Result<()> = result.and_then(|record| {
             for attr in record.attrs.iter().filter(|attr| attr.header.non_resident) {
-                let owner = match edit.allocation_attribute {
-                    Some(id) => {
-                        number == directory
+                let owner = match edit.allocation_owner {
+                    Some((record_number, id)) => {
+                        number == record_number
                             && attr.header.attr_type == INDEX_ALLOCATION
                             && attr.header.attribute_id == id
                     }

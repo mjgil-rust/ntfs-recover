@@ -6,11 +6,8 @@ use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 
-use super::{
-    collect_file_name_keys, Link, Node, ATTR_ATTRIBUTE_LIST, ATTR_BITMAP, ATTR_DATA,
-    ATTR_FILE_NAME, INDEX_ALLOCATION, INDEX_NAME, INDEX_ROOT,
-};
-use crate::check_volume::{bit, protect_record, Stream, Volume, UPDATE_STRIDE};
+use super::{collect_file_name_keys, Link, Node, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME};
+use crate::check_volume::{bit, protect_record, Volume, UPDATE_STRIDE};
 use crate::parser::attribute_list::parse_attribute_list_strict;
 use crate::parser::error::read_u32_le;
 use crate::repair_plan::{split_ranges, SectorEdit};
@@ -154,21 +151,15 @@ pub(crate) fn plan_rebuild_index(
     number: u64,
     all_keys: &HashMap<u64, Vec<Key>>,
 ) -> Result<Vec<SectorEdit>> {
-    let mut directory = volume.record(number)?;
+    let directory = volume.record(number)?;
     ensure!(
         directory.header.is_in_use()
             && directory.header.is_base_record()
             && directory.header.is_directory(),
         "select a live directory record"
     );
-    ensure!(
-        directory.named(ATTR_ATTRIBUTE_LIST, "")?.is_none(),
-        "directory index extents in an attribute list are unsupported"
-    );
-    let root = directory
-        .named(INDEX_ROOT, INDEX_NAME)?
-        .context("missing $I30 INDEX_ROOT")?;
-    let root_data = directory.resident(root)?;
+    let resolved = super::resolve_index_attributes(volume, &directory, number)?;
+    let root_data = &resolved.root_data;
     let block_size = volume.boot.index_record_size as usize;
     ensure!(
         read_u32_le(root_data, 0)? == ATTR_FILE_NAME
@@ -190,36 +181,32 @@ pub(crate) fn plan_rebuild_index(
         "directory contains names with ambiguous NTFS collation"
     );
 
-    let original_record = volume.raw_record(number)?;
     let mut edits = Vec::new();
-    match (
-        directory.named(INDEX_ALLOCATION, INDEX_NAME)?,
-        directory.named(ATTR_BITMAP, INDEX_NAME)?,
-    ) {
+    match (resolved.allocation, resolved.bitmap) {
         (None, None) => {
-            let resident = root.resident.as_ref().context("nonresident INDEX_ROOT")?;
-            let start = root.header.record_offset + usize::from(resident.content_offset) + 16;
+            let root_record = resolved.root_record;
+            let mut target = volume.file_record(root_record)?;
+            let start = resolved.root_attr_offset + resolved.root_content_offset + 16;
             let end = start
                 + root_data
                     .len()
                     .checked_sub(16)
                     .context("short INDEX_ROOT")?;
-            encode_leaf(&mut directory.bytes[start..end], 16, &keys)?;
-            protect_record(&mut directory.bytes)?;
-            let ranges = volume.record_ranges(number)?;
+            encode_leaf(&mut target.bytes[start..end], 16, &keys)?;
+            protect_record(&mut target.bytes)?;
+            let original_record = volume.raw_record(root_record)?;
+            let ranges = volume.record_ranges(root_record)?;
             let description = format!("rebuild resident index for directory MFT {number}");
             edits.extend(split_ranges(
                 &ranges,
                 &original_record,
-                &directory.bytes,
+                &target.bytes,
                 "directory-index",
                 &description,
             ));
         }
-        (Some(attr), Some(bitmap)) => {
+        (Some(stream), Some(bitmap)) => {
             let root = Node::parse(&root_data[16..]).context("unreadable $I30 root separators")?;
-            let stream = Stream::single(&directory, attr, &volume.boot)?;
-            let bitmap = volume.attribute_bytes(&directory, bitmap, super::BITMAP_LIMIT)?;
             let count: usize = bitmap.iter().map(|byte| byte.count_ones() as usize).sum();
             ensure!(count == root.children.len() && count != 0,
                 "only directory trees whose root directly references every allocated leaf are supported");

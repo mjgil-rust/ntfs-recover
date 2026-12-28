@@ -280,3 +280,75 @@ fn repair_all_can_release_unclaimed_allocations_only_with_flag() {
     );
     assert_eq!(fs::read(&input).unwrap(), damaged);
 }
+
+#[test]
+fn repair_all_rebuilds_index_extents_listed_in_directory_attribute_list() {
+    let scratch = Scratch::new();
+    let input = scratch.join("attrlist.img");
+    let fixed = scratch.join("attrlist-fixed.img");
+    common::move_directory_index_to_extension(&input);
+    let mut damaged = fs::read(&input).unwrap();
+    // Break the INDX signature in the extension-owned allocation stream.
+    damaged[common::INDEX] = b'X';
+    fs::write(&input, &damaged).unwrap();
+
+    let preflight = run(&["fsck", "--check", path(&input), "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert!(
+        report["finding_counts"]
+            .as_object()
+            .unwrap()
+            .contains_key("directory_index_unavailable"),
+        "{report:#}"
+    );
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed), "--json"]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_quarantine_copy_reallocates_the_later_cross_linked_claim() {
+    let scratch = Scratch::new();
+    let input = scratch.join("cross-copy.img");
+    let fixed = scratch.join("cross-copy-fixed.img");
+    common::volume_check_image(&input, false, false, false);
+    common::cross_link_index_cluster(&input);
+    let original = fs::read(&input).unwrap();
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+        "--cross-link-policy",
+        "quarantine-copy",
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed), "--json"]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn repair_all_reports_pending_journal_replay_in_dry_run() {
+    let scratch = Scratch::new();
+    let input = scratch.join("pending.img");
+    common::volume_check_image(&input, false, true, false);
+    let original = fs::read(&input).unwrap();
+    let dry = run(&["repair-all", path(&input)]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry));
+    assert!(
+        text(&dry).contains("pending NTFS journal replay"),
+        "{}",
+        text(&dry)
+    );
+    assert_eq!(fs::read(&input).unwrap(), original);
+}

@@ -4,7 +4,9 @@ use std::process::Command;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::check_volume::{open_source, Volume};
+use std::fs::File;
+
+use crate::check_volume::{open_source, source_path, Volume};
 use crate::fsck;
 use crate::fsck_log::{self, LogState};
 use crate::image_repair;
@@ -52,7 +54,7 @@ pub(crate) fn replay(source: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn needs_replay(volume: &mut Volume) -> Result<bool> {
+pub(crate) fn needs_replay(volume: &mut Volume) -> Result<bool> {
     let log = fsck_log::inspect(volume);
     let flags = fsck::read_volume_flags(volume)?;
     match replay_action(log.state, flags) {
@@ -78,4 +80,48 @@ pub(crate) fn replay_action(state: LogState, flags: u16) -> Action {
         LogState::Empty | LogState::Clean => Action::Skip,
         LogState::MayNeedReplay => Action::Replay,
     }
+}
+
+/// Run `ntfsrecover` on an existing regular image or claimed unmounted device.
+pub(crate) fn replay_file(path: &Path) -> Result<()> {
+    let mut volume = Volume::open(File::open(path)?, false)?;
+    if !needs_replay(&mut volume)? {
+        return Ok(());
+    }
+    drop(volume);
+    let result = Command::new("ntfsrecover")
+        .arg("-s")
+        .arg(path)
+        .status()
+        .context("start ntfsrecover from NTFS-3G")?;
+    ensure!(result.success(), "ntfsrecover failed with {result}");
+    let mut volume = Volume::open(File::open(path)?, false)?;
+    let log = fsck_log::inspect(&mut volume);
+    ensure!(
+        matches!(log.state, LogState::Empty | LogState::Clean),
+        "journal replay left an unclean journal: {}",
+        log.detail
+    );
+    Ok(())
+}
+
+/// Replay a pending journal directly on an unmounted macOS partition or regular image.
+pub(crate) fn replay_in_place(source: &Path) -> Result<()> {
+    let path = source_path(source)?;
+    let info = path.metadata()?;
+    #[cfg(not(target_os = "macos"))]
+    ensure!(
+        info.is_file(),
+        "in-place journal replay on a device requires macOS Disk Arbitration"
+    );
+    #[cfg(target_os = "macos")]
+    let claim = if !info.is_file() {
+        Some(crate::macos_disk::Claim::new(&path)?)
+    } else {
+        None
+    };
+    replay_file(&path)?;
+    #[cfg(target_os = "macos")]
+    drop(claim);
+    Ok(())
 }

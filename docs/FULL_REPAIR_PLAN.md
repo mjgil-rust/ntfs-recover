@@ -269,9 +269,10 @@ The first complete implementation slice is now in the tree:
   writes (`src/repair_all.rs`).
 - Complete finding capture in `fsck::Report` (`all_findings`, not truncated) for
   repair planning while preserving the existing JSON sample output.
-- Directory index planning supports resident and directly-rooted non-resident
-  `$I30` trees in one MFT-name scan; rebuilds fix stale/missing/duplicate/name
-  mismatch entries together.
+- Directory index resolution/rebuild supports resident and non-resident
+  `$I30` trees in one MFT-name scan, including INDEX_ROOT / INDEX_ALLOCATION /
+  BITMAP extents referenced through `$ATTRIBUTE_LIST` extension records;
+  rebuilds fix stale/missing/duplicate/name mismatch entries together.
 - MFT mirror synchronization after all primary edits (including flag/bitmap
   edits to records 0..3) is automatic.
 - MFT allocation bitmap cleanup, dirty/chkdsk flag clearing, and cluster bitmap
@@ -280,17 +281,22 @@ The first complete implementation slice is now in the tree:
   when a single live base/parent is proven.
 - Cross-linked clusters: `--cross-link-policy keep-first` sparsifies the later
   claim's overlapping data-run ranges (same logical VCN layout, no physical
-  claim overlap); `report` remains the default and blocks execution.
+  claim overlap); `quarantine-copy` allocates contiguous free clusters, copies
+  the later claim's overlapping data there, updates its run list and marks the
+  new clusters in `$Bitmap`; `report` remains the default and blocks execution.
+- Pending `$LogFile` replay: `repair-all --execute` runs `ntfsrecover -s` on an
+  image copy or unmounted device before planning remaining repairs; in-place
+  replay requires `--no-backup --yes-no-backup` because ntfsrecover writes are
+  not sector-prebacked.
 - `--release-unclaimed` clears `$Bitmap` bits for allocated clusters with no
   metadata owner; without the flag those findings remain blocked.
 
 Current explicit blockers (reported instead of guessed):
 
-- Directory index extents stored via attribute lists are not rebuilt yet.
-- `quarantine-copy` cross-link copy/reallocation is not implemented; `keep-first`
-  and `report` are available.
-- `invalid_mft_slot`, `invalid_file_name`, invalid cluster runs, unavailable
-  metadata, and journal replay on physical devices remain report/blocked.
+- `invalid_mft_slot`, `invalid_file_name`, invalid cluster runs, unreadable /
+  unavailable metadata (MFT bitmap, volume bitmap, mirror, volume information),
+  and journals in indeterminate state remain report/blocked; these represent
+  unreadable or unrecoverable metadata rather than a verified repair rule.
 - A dirty volume with `$LogFile` filled with `0xff` requires
   `--allow-unverified-log` before any write.
 

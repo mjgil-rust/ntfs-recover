@@ -183,7 +183,12 @@ pub fn protect_record(bytes: &mut [u8]) -> Result<()> {
 }
 
 impl Stream {
-    fn append(&mut self, record: &Record, attr: &Attribute, boot: &BootSector) -> Result<()> {
+    pub(crate) fn append(
+        &mut self,
+        record: &Record,
+        attr: &Attribute,
+        boot: &BootSector,
+    ) -> Result<()> {
         let desc = attr
             .non_resident
             .as_ref()
@@ -259,7 +264,7 @@ impl Stream {
         Ok(result)
     }
 
-    fn complete(&self) -> Result<()> {
+    pub(crate) fn complete(&self) -> Result<()> {
         ensure!(
             self.initialized <= self.mapped,
             "missing nonresident stream extents"

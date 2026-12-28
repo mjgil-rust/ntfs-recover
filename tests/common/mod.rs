@@ -609,3 +609,91 @@ pub fn damaged_mft_runs(path: &Path, complete: bool) -> Vec<u8> {
     fs::write(path, &disk).unwrap();
     disk
 }
+
+#[allow(dead_code)]
+pub fn move_directory_index_to_extension(path: &Path) {
+    let mut disk = volume_check_image(path, false, false, false);
+    // Extend the image to 64 clusters so record 10 can hold a real $UpCase table.
+    disk.resize(64 * CLUSTER, 0);
+    let sectors = (64 * CLUSTER / 512) as u64;
+    put64(&mut disk, 40, sectors - 1);
+    let mut upcase = vec![0u8; 32 * CLUSTER];
+    for unit in 0..=u16::MAX as usize {
+        let value = if (b'a' as usize..=b'z' as usize).contains(&unit) {
+            unit as u16 - 32
+        } else {
+            unit as u16
+        };
+        put16(&mut upcase, unit * 2, value);
+    }
+    disk[20 * CLUSTER..52 * CLUSTER].copy_from_slice(&upcase);
+    record(&mut disk, 10, 2, IN_USE, &[nonresident(0x80, "", 20, 32)]);
+    let mut volume_bitmap = vec![0u8; 8];
+    volume_bitmap[0] = 0xff;
+    volume_bitmap[1] = 0x01;
+    for cluster in 20..52 {
+        volume_bitmap[cluster / 8] |= 1 << (cluster % 8);
+    }
+    record(
+        &mut disk,
+        6,
+        6,
+        IN_USE,
+        &[resident(0x80, "", &volume_bitmap)],
+    );
+
+    // Move record 5's $I30 INDEX_ALLOCATION and BITMAP into extension record 11.
+    record(
+        &mut disk,
+        11,
+        1,
+        IN_USE,
+        &[
+            nonresident(0xa0, "$I30", (INDEX / CLUSTER) as u8, 1),
+            resident(0xb0, "$I30", &[1]),
+        ],
+    );
+    let base_ref = reference(5, 5);
+    put64(&mut disk, MFT + 11 * RECORD + 32, base_ref);
+    let named_entry = |kind: u32, target: u64, attribute_id: u16| -> Vec<u8> {
+        let mut entry = vec![0u8; 40];
+        put32(&mut entry, 0, kind);
+        put16(&mut entry, 4, 40);
+        entry[6] = 4;
+        entry[7] = 32;
+        put64(&mut entry, 8, 0);
+        put64(&mut entry, 16, target);
+        put16(&mut entry, 24, attribute_id);
+        for (i, unit) in "$I30".encode_utf16().enumerate() {
+            put16(&mut entry, 32 + i * 2, unit);
+        }
+        entry
+    };
+    let mut list = Vec::new();
+    list.extend_from_slice(&named_entry(0x90, base_ref, 0));
+    list.extend_from_slice(&named_entry(0xa0, reference(11, 1), 0));
+    list.extend_from_slice(&named_entry(0xb0, reference(11, 1), 1));
+    let raw = &disk[MFT + 5 * RECORD..MFT + 6 * RECORD];
+    let root_data = {
+        let word = |pos: usize| u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap());
+        let dword = |pos: usize| u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let attr = 56usize;
+        let resident_off = usize::from(word(attr + 20));
+        let len = dword(attr + 16) as usize;
+        raw[attr + resident_off..attr + resident_off + len].to_vec()
+    };
+    record(
+        &mut disk,
+        5,
+        5,
+        IN_USE | 2,
+        &[
+            resident(0x90, "$I30", &root_data),
+            resident(0x20, "", &list),
+        ],
+    );
+    // Mark MFT record 11 allocated in the MFT bitmap (record 0 and mirror).
+    disk[MFT + 56 + 72 + 25] |= 0x08;
+    disk[5 * CLUSTER + 56 + 72 + 25] |= 0x08;
+    fs::write(path, &disk).unwrap();
+}
