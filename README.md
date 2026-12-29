@@ -415,6 +415,10 @@ Notably absent: `ntfs` crate, `byteorder` (uses stdlib `from_le_bytes`), `nom`/`
   model, write-safety architecture, and implementation slices.
 - [`docs/REMAINING_REPAIR_PLAN.md`](docs/REMAINING_REPAIR_PLAN.md) — open
   findings and blocked repair classes on the 2 TB drive.
+- [`docs/NTFS_NOTES.md`](docs/NTFS_NOTES.md) — verified NTFS on-disk notes
+  (geometry, MFT/fixups, attributes/run lists, `$I30` B-tree layout and
+  invariants, `$Bitmap` claims, `$LogFile` state, cross-link/quarantine
+  semantics, empirical facts and environment lessons).
 - [`docs/NTFS_SPEC_ASSESSMENT.md`](docs/NTFS_SPEC_ASSESSMENT.md) — what a full
   NTFS specification would require, scope tiers, effort estimates, and the
   recommended repair-subset spec next step.
