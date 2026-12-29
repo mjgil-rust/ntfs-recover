@@ -1,13 +1,13 @@
 //! Read-only structural dumps of individual MFT records for diagnostics.
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
 use crate::check_volume::{open_source, Volume, RECORD_MASK};
 use crate::directory_index::resolve_index_attributes;
 use crate::parser::attribute_list::parse_attribute_list_strict;
-use crate::parser::attributes::{Attribute, ATTR_ATTRIBUTE_LIST};
+use crate::parser::attributes::{Attribute, ATTR_ATTRIBUTE_LIST, ATTR_DATA};
 use crate::parser::data_runs::decode_data_runs_strict;
 
 fn attribute_name(record: &crate::check_volume::Record, attr: &Attribute) -> Option<String> {
@@ -480,3 +480,195 @@ pub fn diagnose_extension(source: &Path, numbers: &[u64], json: bool) -> Result<
     }
     Ok(())
 }
+
+/// Report allocated clusters in `$Bitmap` that no live metadata attribute
+/// claims, and whether any parseable MFT record (live or not) still references
+/// them. Read-only; used to judge whether `--release-unclaimed` is safe.
+pub fn diagnose_unclaimed(source: &Path, cache: Option<&Path>, json: bool) -> Result<()> {
+    let mut volume = Volume::open_cached(open_source(source)?, false, cache)?;
+    let clusters = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
+    let length = clusters.div_ceil(8) as usize;
+    let record = volume.file_record(6)?;
+    let attr = record
+        .named(ATTR_DATA, "")
+        .context("checking $Bitmap DATA")?
+        .context("$Bitmap DATA missing")?;
+    let mut bitmap = volume.attribute_bytes(&record, attr, u64::MAX)?;
+    ensure!(
+        bitmap.len() >= length,
+        "$Bitmap is too short for the volume"
+    );
+    bitmap.truncate(length);
+
+    // (record, attr_type, attr_id, in_use, occupied, start, end)
+    let mut all_runs: Vec<(u64, u32, u16, bool, Option<bool>, u64, u64)> = Vec::new();
+    let mut claims: Vec<std::ops::Range<u64>> = Vec::new();
+    let mut invalid: Vec<Value> = Vec::new();
+    let mut slots_visited = 0u64;
+    volume.visit_slots(|volume, number, result| {
+        slots_visited += 1;
+        let Ok(record) = result else {
+            return;
+        };
+        let Some(record) = record else {
+            return;
+        };
+        let live = record.header.is_in_use();
+        let occupied = volume.occupied(number);
+        for attr in record.attrs.iter().filter(|attr| attr.header.non_resident) {
+            match crate::fsck::physical_runs(&record, attr, clusters) {
+                Ok(runs) => {
+                    for run in runs.into_iter().filter(|run| !run.is_sparse) {
+                        let start = run.cluster_offset;
+                        let end = start + run.cluster_count;
+                        all_runs.push((
+                            number,
+                            attr.header.attr_type,
+                            attr.header.attribute_id,
+                            live,
+                            occupied,
+                            start,
+                            end,
+                        ));
+                        if live || occupied == Some(true) {
+                            claims.push(start..end);
+                        }
+                    }
+                }
+                Err(error) => invalid.push(json!({
+                    "record": number,
+                    "attr_type": format!("{:#x}", attr.header.attr_type),
+                    "attr_id": attr.header.attribute_id,
+                    "error": format!("{error:#}"),
+                })),
+            }
+        }
+    })?;
+
+    // NTFS reserves the first cluster for the primary boot sector (same rule
+    // as fsck's cluster_coverage).
+    claims.push(0..1);
+    let mut claimed = vec![0u8; length];
+    for range in &claims {
+        let start = range.start as usize;
+        let end = (range.end as usize).min(clusters as usize);
+        if start < end {
+            crate::fsck::set_bits(&mut claimed, start, end);
+        }
+    }
+    let mut any_bits = vec![0u8; length];
+    for &(_, _, _, _, _, start, end) in &all_runs {
+        let start = start as usize;
+        let end = (end as usize).min(clusters as usize);
+        if start < end {
+            crate::fsck::set_bits(&mut any_bits, start, end);
+        }
+    }
+
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (index, (&actual, &expected)) in bitmap.iter().zip(&claimed).enumerate() {
+        let base = index as u64 * 8;
+        let remaining = clusters.saturating_sub(base).min(8);
+        let valid = ((1u16 << remaining) - 1) as u8;
+        let mut bits = actual & !expected & valid;
+        while bits != 0 {
+            let offset = bits.trailing_zeros() as u64;
+            let width = (bits >> offset).trailing_ones() as u64;
+            let start = base + offset;
+            let end = start + width;
+            if let Some(last) = ranges.last_mut().filter(|last| last.1 == start) {
+                last.1 = end;
+            } else {
+                ranges.push((start, end));
+            }
+            bits &= !((((1u16 << width) - 1) as u8) << offset);
+        }
+    }
+
+    let mut referenced_ranges = 0usize;
+    let mut referenced_clusters = 0u64;
+    let mut list = Vec::new();
+    for &(start, end) in &ranges {
+        let first = (start / 8) as usize;
+        let last = ((end - 1) / 8) as usize;
+        let mut any = false;
+        for (index, &byte) in any_bits[first..=last].iter().enumerate() {
+            let position = first + index;
+            let mut bits = byte;
+            if position == first {
+                bits &= 0xffu8 << (start % 8);
+            }
+            if position == last {
+                let remaining = end % 8;
+                if remaining != 0 {
+                    bits &= ((1u16 << remaining) - 1) as u8;
+                }
+            }
+            if bits != 0 {
+                any = true;
+                break;
+            }
+        }
+        let mut references = Vec::new();
+        if any {
+            referenced_ranges += 1;
+            referenced_clusters += end - start;
+            for &(record, attr_type, attr_id, live, occupied, run_start, run_end) in &all_runs {
+                if run_start < end && run_end > start {
+                    references.push(json!({
+                        "record": record,
+                        "attr_type": format!("{attr_type:#x}"),
+                        "attr_id": attr_id,
+                        "in_use": live,
+                        "occupied": occupied,
+                        "run_start": run_start,
+                        "run_end": run_end,
+                        "overlap": run_end.min(end) - run_start.max(start),
+                    }));
+                }
+            }
+        }
+        list.push(json!({
+            "start": start,
+            "end": end,
+            "clusters": end - start,
+            "references": references,
+        }));
+    }
+    let total_clusters: u64 = ranges.iter().map(|(start, end)| end - start).sum();
+    let report = json!({
+        "volume_serial": format!("{:016x}", volume.boot.volume_serial),
+        "clusters": clusters,
+        "slots_visited": slots_visited,
+        "unclaimed": {
+            "ranges": ranges.len(),
+            "clusters": total_clusters,
+            "list": list,
+        },
+        "referenced_ranges": referenced_ranges,
+        "referenced_clusters": referenced_clusters,
+        "invalid_clusters": invalid,
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{} unclaimed range(s), {} cluster(s); {} referenced by a parseable record ({} cluster(s))",
+            ranges.len(),
+            total_clusters,
+            referenced_ranges,
+            referenced_clusters
+        );
+        for entry in report["unclaimed"]["list"].as_array().unwrap() {
+            println!(
+                "  clusters {}..{} ({} cluster(s), {} reference(s))",
+                entry["start"],
+                entry["end"],
+                entry["clusters"],
+                entry["references"].as_array().map_or(0, Vec::len)
+            );
+        }
+    }
+    Ok(())
+}
+

@@ -51,6 +51,15 @@ directories`). Use `-v`/`RUST_LOG=debug` for more.
 Checks one directory's `$I30` index (default record 5, root). Use
 `--forward-only` to skip the full MFT backlink scan.
 
+### `diag-unclaimed <source> [--json]`
+
+Lists every allocated cluster range in `$Bitmap` that no live metadata
+attribute claims (`unclaimed_allocated_clusters`) and marks whether any
+parseable MFT record (even one whose header is not in use) still references
+those clusters. Use it before `--release-unclaimed` to confirm the ranges are
+truly unreferenced (`referenced_ranges == 0`) rather than allocations orphaned
+by a partially applied or blocked repair.
+
 ### `diag-record`, `diag-index`, `diag-extension`
 
 Read-only structural dumps of specific MFT records, a directory's `$I30` tree
@@ -271,6 +280,10 @@ meant to change (most repair tests do this).
 - Cross-link blocking usually means the rewritten run list does not fit the
   attribute's existing space; it needs attribute relocation, not a larger
   ticket.
+- Quarantine-copy copies and their `$Bitmap` claims are only emitted for
+  extents whose rewritten run list fits; a blocked extent used to leave its
+  copied destination clusters allocated but unreferenced (fix in `fd42`-scale
+  change, see `plan_cross_links`). Use `diag-unclaimed` to audit.
 - Pending `$LogFile` replay is delegated to external `ntfsrecover` and
   invalidates read-cache and byte-level assumptions; inspect `logfile.state`
   first.

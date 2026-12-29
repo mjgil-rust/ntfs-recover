@@ -1744,6 +1744,10 @@ fn plan_cross_links(
     }
 
     let mut replacements: BTreeMap<(usize, u64, u64), u64> = BTreeMap::new();
+    // Copies and their bitmap claims are only kept for extents whose run list is
+    // actually rewritten; a blocked or failed extent must not orphan allocated
+    // quarantine clusters in $Bitmap.
+    let mut copies: Vec<Vec<(SectorEdit, std::ops::Range<u64>)>> = vec![Vec::new(); pending.len()];
     if quarantine {
         let bitmap = bitmap.as_mut().unwrap();
         // Mark all existing claims in the working bitmap so free-cluster search
@@ -1773,7 +1777,7 @@ fn plan_cross_links(
                             extent.attr_id
                         ),
                     );
-                    continue;
+                    break;
                 };
                 for cluster in start_cluster..start_cluster + needed {
                     bitmap[(cluster / 8) as usize] |= 1 << (cluster % 8);
@@ -1782,19 +1786,27 @@ fn plan_cross_links(
                 volume.read_at(range.start * cluster_size, &mut old_bytes)?;
                 let mut new_original = vec![0; old_bytes.len()];
                 volume.read_at(start_cluster * cluster_size, &mut new_original)?;
-                plan.add_edit(SectorEdit::new(
-                    start_cluster * cluster_size,
-                    new_original,
-                    old_bytes,
-                    "cross-link-copy",
-                    format!(
-                        "copy MFT {} attribute {} cluster range to quarantine clusters",
-                        extent.owner, extent.attr_id
+                copies[index].push((
+                    SectorEdit::new(
+                        start_cluster * cluster_size,
+                        new_original,
+                        old_bytes,
+                        "cross-link-copy",
+                        format!(
+                            "copy MFT {} attribute {} cluster range to quarantine clusters",
+                            extent.owner, extent.attr_id
+                        ),
                     ),
+                    start_cluster..start_cluster + needed,
                 ));
-                extra_claims.push(start_cluster..start_cluster + needed);
                 replacements.insert((index, range.start, range.end), start_cluster);
             }
+        }
+    }
+    let mut failed_indices: BTreeSet<usize> = BTreeSet::new();
+    for (index, extent) in pending.iter().enumerate() {
+        if extent.failed {
+            failed_indices.insert(index);
         }
     }
 
@@ -1811,6 +1823,7 @@ fn plan_cross_links(
                     Some(owner),
                     format!("claiming record unreadable: {error:#}"),
                 );
+                failed_indices.extend(indices);
                 continue;
             }
         };
@@ -1832,6 +1845,7 @@ fn plan_cross_links(
                     Some(owner),
                     format!("attribute ID {} changed while planning", extent.attr_id),
                 );
+                failed_indices.insert(index);
                 continue;
             };
             let Some(desc) = attr.non_resident.as_ref() else {
@@ -1840,6 +1854,7 @@ fn plan_cross_links(
                     Some(owner),
                     format!("attribute ID {} is resident", extent.attr_id),
                 );
+                failed_indices.insert(index);
                 continue;
             };
             let run_start = attr.header.record_offset + usize::from(desc.data_runs_offset);
@@ -1942,6 +1957,7 @@ fn plan_cross_links(
                         encoded.len()
                     ),
                 );
+                failed_indices.insert(index);
                 continue;
             }
             decoded[run_start..run_start + capacity].fill(0);
@@ -1961,6 +1977,15 @@ fn plan_cross_links(
             &format!("replace conflicting runs with sparse holes in MFT {owner}"),
         ) {
             plan.add_edit(edit);
+        }
+    }
+    for (index, entries) in copies.into_iter().enumerate() {
+        if failed_indices.contains(&index) {
+            continue;
+        }
+        for (edit, claim) in entries {
+            plan.add_edit(edit);
+            extra_claims.push(claim);
         }
     }
     Ok(extra_claims)

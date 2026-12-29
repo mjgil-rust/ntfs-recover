@@ -445,3 +445,33 @@ fn fsck_cache_refuses_a_changed_source_volume() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cache"), "{stderr}");
 }
+
+#[test]
+fn diag_unclaimed_reports_unreferenced_allocated_clusters() {
+    let scratch = Scratch::new();
+    let source = scratch.join("unclaimed.img");
+    let mut image = volume_check_image(&source, false, false, false);
+    // Mark free cluster 10 allocated in $Bitmap without any metadata owner.
+    let bitmap = MFT + 6 * RECORD + 56 + 24;
+    image[bitmap + 1] |= 1 << 2;
+    fs::write(&source, &image).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(["diag-unclaimed"])
+        .arg(&source)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["unclaimed"]["ranges"], 1, "{report:#}");
+    assert_eq!(report["unclaimed"]["list"][0]["start"], 10, "{report:#}");
+    assert_eq!(report["referenced_ranges"], 0, "{report:#}");
+    assert_eq!(
+        report["unclaimed"]["list"][0]["references"],
+        serde_json::json!([])
+    );
+}

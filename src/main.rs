@@ -236,6 +236,14 @@ enum Commands {
     },
 
     /// Dump extension-record base checks without writing.
+    DiagUnclaimed {
+        /// NTFS partition image or macOS partition device.
+        source: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     DiagExtension {
         /// NTFS partition image or macOS partition device.
         source: PathBuf,
@@ -467,6 +475,10 @@ fn main() -> Result<()> {
             if !clean {
                 std::process::exit(2);
             }
+        }
+
+        Commands::DiagUnclaimed { source, json } => {
+            diag::diagnose_unclaimed(&source, cli.cache.as_deref(), json)?;
         }
 
         Commands::DiagExtension {
