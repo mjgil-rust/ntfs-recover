@@ -189,13 +189,47 @@ impl Stream {
         attr: &Attribute,
         boot: &BootSector,
     ) -> Result<()> {
+        self.append_extent(record, attr, boot, false)
+    }
+
+    /// Append a non-resident metadata extent continuation.
+    ///
+    /// Some INDEX_ALLOCATION continuation extents were left behind by the
+    /// journal-only recovery with a non-zero attribute flag set and zero
+    /// allocated/real/initialized sizes. Their run lists and VCN ranges are
+    /// still intact, so the extent is accepted as long as it is not marked
+    /// sparse, encrypted or compressed and continues the mapped VCN stream.
+    pub(crate) fn append_metadata_extent(
+        &mut self,
+        record: &Record,
+        attr: &Attribute,
+        boot: &BootSector,
+    ) -> Result<()> {
+        self.append_extent(record, attr, boot, true)
+    }
+
+    fn append_extent(
+        &mut self,
+        record: &Record,
+        attr: &Attribute,
+        boot: &BootSector,
+        allow_flag_bits: bool,
+    ) -> Result<()> {
         let desc = attr
             .non_resident
             .as_ref()
             .context("expected nonresident stream")?;
         let cluster = u64::from(boot.cluster_size);
-        ensure!(
+        // Compressed (0x0001), encrypted (0x4000) and sparse (0x8000) streams
+        // are not supported in metadata run lists.
+        const UNSUPPORTED_FLAGS: u16 = 0x8001 | 0x4000;
+        let flags_ok = if allow_flag_bits && desc.start_vcn > 0 {
+            attr.header.flags & UNSUPPORTED_FLAGS == 0
+        } else {
             attr.header.flags == 0
+        };
+        ensure!(
+            flags_ok
                 && desc.compression_unit == 0
                 && desc.start_vcn == self.mapped / cluster,
             "unsupported stream flags or noncontiguous extent"

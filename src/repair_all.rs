@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::allocation_repair;
-use crate::check_volume::{open_source, protect_record, source_path, Volume};
+use crate::check_volume::{open_source, protect_record, source_path, Stream, Volume};
 use crate::directory_index;
 use crate::fsck::{self, Report};
 use crate::fsck_log::LogState;
@@ -61,6 +61,8 @@ struct Plan {
     phases: BTreeMap<String, PhaseSummary>,
     blocked: Vec<Blocked>,
     notes: Vec<String>,
+    /// Live MFT slots that should be freed in the allocation bitmap.
+    free_mft_slots: Vec<u64>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -188,6 +190,7 @@ fn build_plan(
 
     if plan.blocked.is_empty() {
         plan_extension_bases(volume, report, &mut plan)?;
+        plan_file_name_extensions(volume, report, &mut plan)?;
         plan_parent_references(volume, report, &mut plan)?;
         plan_directory_indexes(volume, report, opts, &mut plan)?;
         plan_mft_allocation(volume, report, opts, &mut plan)?;
@@ -210,6 +213,19 @@ fn build_plan(
     Ok(plan)
 }
 
+fn log_blocked(plan: &Plan) {
+    if plan.blocked.is_empty() {
+        return;
+    }
+    log::warn!("Repair has {} blocked finding(s)", plan.blocked.len());
+    for blocked in &plan.blocked {
+        match blocked.record {
+            Some(record) => log::warn!("blocked {} (MFT {record}): {}", blocked.kind, blocked.detail),
+            None => log::warn!("blocked {}: {}", blocked.kind, blocked.detail),
+        }
+    }
+}
+
 fn finish_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> Result<bool> {
     if !opts.execute {
         print_plan(source, report, plan, opts)?;
@@ -221,6 +237,7 @@ fn finish_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> R
             plan.blocked.len()
         );
     }
+    log_blocked(plan);
     if plan.edits.is_empty() {
         print_plan(source, report, plan, opts)?;
         return Ok(plan.blocked.is_empty());
@@ -251,6 +268,7 @@ fn execute_image_with_replay(source: &Path, output: &Path, opts: &Options) -> Re
             plan.blocked.len()
         );
     }
+    log_blocked(&plan);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -399,7 +417,7 @@ fn plan_extension_bases(volume: &mut Volume, report: &Report, plan: &mut Plan) -
             .unwrap_or_default()
             .into_iter()
             .collect();
-        if unique.len() != 1 {
+        if unique.len() > 1 {
             plan.block(
                 "invalid_extension_base",
                 Some(number),
@@ -409,17 +427,52 @@ fn plan_extension_bases(volume: &mut Volume, report: &Report, plan: &mut Plan) -
             );
             continue;
         }
-        let base_number = *unique.iter().next().unwrap();
-        let base = volume.file_record(base_number)?;
-        if !(base.header.is_in_use() && base.header.is_base_record()) {
-            plan.block(
-                "invalid_extension_base",
-                Some(number),
-                format!("candidate base MFT {base_number} is not a live base record"),
-            );
-            continue;
+        let mut new_ref = None;
+        let mut base_number = 0u64;
+        if let Some(&candidate) = unique.iter().next() {
+            let base = volume.file_record(candidate)?;
+            if base.header.is_in_use() && base.header.is_base_record() {
+                base_number = candidate;
+                new_ref = Some(base.reference(candidate));
+            } else {
+                plan.block(
+                    "invalid_extension_base",
+                    Some(number),
+                    format!("candidate base MFT {candidate} is not a live base record"),
+                );
+                continue;
+            }
+        } else {
+            let existing = extension.header.base_record_reference & crate::check_volume::RECORD_MASK;
+            if let Ok(base) = volume.file_record(existing) {
+                if base.header.is_in_use() && base.header.is_base_record() {
+                    base_number = existing;
+                    new_ref = Some(base.reference(existing));
+                }
+            }
         }
-        let new_ref = base.reference(base_number);
+        let Some(new_ref) = new_ref else {
+            // The extension's base is dead and no live base lists it: free the orphan.
+            if extension.header.is_in_use() {
+                let original = volume.raw_record(number)?;
+                let mut decoded = extension.bytes.clone();
+                let flags = u16::from_le_bytes(decoded[22..24].try_into().unwrap()) & !1;
+                decoded[22..24].copy_from_slice(&flags.to_le_bytes());
+                protect_record(&mut decoded)?;
+                let ranges = volume.record_ranges(number)?;
+                for edit in split_ranges(
+                    &ranges,
+                    &original,
+                    &decoded,
+                    "extension-base",
+                    &format!("clear orphan extension MFT record {number}"),
+                ) {
+                    plan.add_edit(edit);
+                }
+                plan.free_mft_slots.push(number);
+            }
+            continue;
+        };
         if extension.header.base_record_reference == new_ref {
             continue;
         }
@@ -441,13 +494,594 @@ fn plan_extension_bases(volume: &mut Volume, report: &Report, plan: &mut Plan) -
     Ok(())
 }
 
-fn plan_parent_references(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
+fn mft_slot_unreferenced(
+    volume: &mut Volume,
+    record: &crate::check_volume::Record,
+    number: u64,
+) -> Result<bool> {
+    let base_ref = record.header.base_record_reference;
+    if base_ref == 0 {
+        return Ok(true);
+    }
+    let base_number = base_ref & crate::check_volume::RECORD_MASK;
+    if base_number == number {
+        return Ok(true);
+    }
+    let base = match volume.file_record(base_number) {
+        Ok(base) => base,
+        Err(_) => return Ok(true),
+    };
+    if !(base.header.is_in_use()
+        && base.header.is_base_record()
+        && base.reference(base_number) == base_ref)
+    {
+        return Ok(true);
+    }
+    let Some(list_attr) = base.named(ATTR_ATTRIBUTE_LIST, "")? else {
+        return Ok(true);
+    };
+    let bytes = volume.attribute_bytes(&base, list_attr, 16 * 1024 * 1024)?;
+    let entries = parse_attribute_list_strict(&bytes)?;
+    Ok(!entries
+        .iter()
+        .any(|entry| entry.mft_record_number == number))
+}
+
+
+fn attr_name_units(record: &crate::check_volume::Record, attr: &crate::parser::attributes::Attribute) -> Vec<u16> {
+    let length = usize::from(attr.header.name_length);
+    if length == 0 {
+        return Vec::new();
+    }
+    let start = attr.header.record_offset + usize::from(attr.header.name_offset);
+    if start + length * 2 > record.bytes.len() {
+        return Vec::new();
+    }
+    record.bytes[start..start + length * 2]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+/// Rebuild a complete `$ATTRIBUTE_LIST` from the base record's own attributes
+/// and every live extension record that points back at the base.
+fn build_attribute_list_bytes(
+    volume: &mut Volume,
+    base_number: u64,
+    base: &crate::check_volume::Record,
+) -> Result<Vec<u8>> {
+    struct Item {
+        attr_type: u32,
+        attr_id: u16,
+        start_vcn: u64,
+        name: Vec<u16>,
+        mft_reference: u64,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut add = |record: &crate::check_volume::Record,
+                   reference: u64,
+                   include_all: bool| {
+        for attr in &record.attrs {
+            if attr.header.attr_type == ATTR_ATTRIBUTE_LIST && !include_all {
+                continue;
+            }
+            if attr.header.attr_type == ATTR_ATTRIBUTE_LIST {
+                continue;
+            }
+            items.push(Item {
+                attr_type: attr.header.attr_type,
+                attr_id: attr.header.attribute_id,
+                start_vcn: attr
+                    .non_resident
+                    .as_ref()
+                    .map(|desc| desc.start_vcn)
+                    .unwrap_or(0),
+                name: attr_name_units(record, attr),
+                mft_reference: reference,
+            });
+        }
+    };
+    add(base, base.reference(base_number), true);
+    let base_reference = base.reference(base_number);
+    let mut extensions = Vec::new();
+    volume.try_visit_slots(|_volume, number, record| {
+        if let Ok(Some(record)) = record {
+            if record.header.is_in_use()
+                && !record.header.is_base_record()
+                && record.header.base_record_reference == base_reference
+            {
+                extensions.push((number, record));
+            }
+        }
+        Ok(())
+    })?;
+    for (number, record) in extensions {
+        add(&record, record.reference(number), false);
+    }
+    items.sort_by(|a, b| {
+        (a.attr_type, &a.name, a.start_vcn, a.mft_reference, a.attr_id).cmp(&(
+            b.attr_type,
+            &b.name,
+            b.start_vcn,
+            b.mft_reference,
+            b.attr_id,
+        ))
+    });
+    let mut bytes = Vec::new();
+    for item in items {
+        let name_bytes = item.name.len() * 2;
+        let length = (26 + name_bytes).next_multiple_of(8);
+        let start = bytes.len();
+        bytes.resize(start + length, 0);
+        let entry = &mut bytes[start..start + length];
+        entry[0..4].copy_from_slice(&item.attr_type.to_le_bytes());
+        entry[4..6].copy_from_slice(&(length as u16).to_le_bytes());
+        entry[6] = item.name.len() as u8;
+        entry[7] = if name_bytes == 0 { 0 } else { 26 };
+        entry[8..16].copy_from_slice(&item.start_vcn.to_le_bytes());
+        entry[16..24].copy_from_slice(&item.mft_reference.to_le_bytes());
+        entry[24..26].copy_from_slice(&item.attr_id.to_le_bytes());
+        for (index, unit) in item.name.iter().enumerate() {
+            entry[26 + index * 2..28 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+fn plan_file_name_extensions(
+    volume: &mut Volume,
+    report: &Report,
+    plan: &mut Plan,
+) -> Result<()> {
+    let affected: BTreeSet<u64> = report
+        .all_findings
+        .iter()
+        .filter(|finding| {
+            finding.kind == "invalid_file_name"
+                && finding
+                    .detail
+                    .contains("missing from its base attribute list")
+        })
+        .filter_map(|finding| finding.record)
+        .collect();
+    for number in affected {
+        let extension = match volume.file_record(number) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "invalid_file_name",
+                    Some(number),
+                    format!("record unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        let base_ref = extension.header.base_record_reference;
+        let base_number = base_ref & crate::check_volume::RECORD_MASK;
+        let base = match volume.file_record(base_number) {
+            Ok(record) if record.header.is_in_use() && record.header.is_base_record() => record,
+            Ok(_) => {
+                plan.block(
+                    "invalid_file_name",
+                    Some(number),
+                    format!("base MFT {base_number} is not a live base record"),
+                );
+                continue;
+            }
+            Err(error) => {
+                plan.block(
+                    "invalid_file_name",
+                    Some(number),
+                    format!("base MFT {base_number} unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        let Some(file_name) = extension
+            .attrs
+            .iter()
+            .find(|attr| attr.header.attr_type == ATTR_FILE_NAME)
+        else {
+            plan.block(
+                "invalid_file_name",
+                Some(number),
+                "extension has no FILE_NAME attribute",
+            );
+            continue;
+        };
+        let Some(list_attr) = base.named(ATTR_ATTRIBUTE_LIST, "")? else {
+            plan.block(
+                "invalid_file_name",
+                Some(number),
+                format!("base MFT {base_number} has no $ATTRIBUTE_LIST"),
+            );
+            continue;
+        };
+        if list_attr.header.non_resident {
+            let content = match build_attribute_list_bytes(volume, base_number, &base) {
+                Ok(content) => content,
+                Err(error) => {
+                    plan.block(
+                        "invalid_file_name",
+                        Some(number),
+                        format!("could not rebuild base $ATTRIBUTE_LIST: {error:#}"),
+                    );
+                    continue;
+                }
+            };
+            let desc = list_attr.non_resident.as_ref().unwrap();
+            let stream = Stream::single(&base, list_attr, &volume.boot)?;
+            let old_real = desc.real_size as usize;
+            let new_len = old_real.max(content.len());
+            if new_len > desc.allocated_size as usize || stream.len() < new_len as u64 {
+                plan.block(
+                    "invalid_file_name",
+                    Some(number),
+                    "rebuilt $ATTRIBUTE_LIST does not fit the allocated stream",
+                );
+                continue;
+            }
+            let physical = volume.stream_ranges(&stream, 0, new_len)?;
+            let mut original = vec![0; new_len];
+            volume.read_stream(&stream, 0, &mut original)?;
+            let mut replacement = vec![0; new_len];
+            replacement[..content.len()].copy_from_slice(&content);
+            for edit in split_ranges(
+                &physical,
+                &original,
+                &replacement,
+                "extension-base",
+                &format!(
+                    "rebuild $ATTRIBUTE_LIST content of MFT {base_number} listing {number}"
+                ),
+            ) {
+                plan.add_edit(edit);
+            }
+            if new_len > old_real {
+                let attr_offset = list_attr.header.record_offset;
+                let mut decoded = base.bytes.clone();
+                decoded[attr_offset + 48..attr_offset + 56]
+                    .copy_from_slice(&(new_len as u64).to_le_bytes());
+                decoded[attr_offset + 56..attr_offset + 64]
+                    .copy_from_slice(&(new_len as u64).to_le_bytes());
+                protect_record(&mut decoded)?;
+                let original_record = volume.raw_record(base_number)?;
+                let ranges = volume.record_ranges(base_number)?;
+                for edit in split_ranges(
+                    &ranges,
+                    &original_record,
+                    &decoded,
+                    "extension-base",
+                    &format!("extend nonresident $ATTRIBUTE_LIST of MFT {base_number}"),
+                ) {
+                    plan.add_edit(edit);
+                }
+            }
+            continue;
+        }
+        let content = base.resident(list_attr)?.to_vec();
+        let entries = parse_attribute_list_strict(&content)?;
+        let mut offsets = Vec::new();
+        {
+            let mut pos = 0usize;
+            for entry in &entries {
+                offsets.push((pos, entry.clone()));
+                pos += usize::from(entry.entry_length);
+            }
+        }
+        let mut target: Option<(usize, crate::parser::attribute_list::AttrListEntry)> = None;
+        let mut ambiguous = false;
+        for (offset, entry) in &offsets {
+            if entry.attr_type == ATTR_FILE_NAME && entry.name_length == 0 && entry.start_vcn == 0 {
+                if target.is_some() {
+                    ambiguous = true;
+                }
+                target = Some((*offset, entry.clone()));
+            }
+        }
+        if ambiguous {
+            plan.block(
+                "invalid_file_name",
+                Some(number),
+                "base attribute list has multiple FILE_NAME entries",
+            );
+            continue;
+        }
+        let reference = extension.reference(number);
+        let attr_offset = list_attr.header.record_offset;
+        let content_offset = usize::from(
+            list_attr
+                .resident
+                .as_ref()
+                .context("resident header missing")?
+                .content_offset,
+        );
+        let old_attr_len = list_attr.header.length as usize;
+        let old_content_len = content.len();
+        let mut decoded = base.bytes.clone();
+        let mut new_content_len = old_content_len;
+        let mut new_attr_len = old_attr_len;
+        match target {
+            Some((offset, entry))
+                if entry.mft_reference == reference
+                    && entry.attribute_id == file_name.header.attribute_id =>
+            {
+                let _ = offset;
+                continue;
+            }
+            Some((offset, _entry)) => {
+                decoded[attr_offset + content_offset + offset + 16
+                    ..attr_offset + content_offset + offset + 24]
+                    .copy_from_slice(&reference.to_le_bytes());
+                decoded[attr_offset + content_offset + offset + 24
+                    ..attr_offset + content_offset + offset + 26]
+                    .copy_from_slice(&file_name.header.attribute_id.to_le_bytes());
+            }
+            None => {
+                let used: usize = entries.iter().map(|e| usize::from(e.entry_length)).sum();
+                let entry_len = 26usize;
+                let required = used + entry_len;
+                if required > content.len() {
+                    new_content_len = required;
+                    let minimum = content_offset + new_content_len;
+                    let rounded = minimum.next_multiple_of(8);
+                    if rounded > new_attr_len {
+                        new_attr_len = rounded;
+                    }
+                }
+                let base_end = attr_offset + new_attr_len;
+                if base_end + 4 > decoded.len() {
+                    plan.block(
+                        "invalid_file_name",
+                        Some(number),
+                        "no room in the base record for a FILE_NAME attribute-list entry",
+                    );
+                    continue;
+                }
+                let content_start = attr_offset + content_offset;
+                if content_start + new_content_len > attr_offset + new_attr_len {
+                    plan.block(
+                        "invalid_file_name",
+                        Some(number),
+                        "base $ATTRIBUTE_LIST content does not fit",
+                    );
+                    continue;
+                }
+                decoded[content_start + used..content_start + new_content_len].fill(0);
+                let entry_start = content_start + used;
+                decoded[entry_start..entry_start + 4]
+                    .copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+                decoded[entry_start + 4..entry_start + 6]
+                    .copy_from_slice(&(entry_len as u16).to_le_bytes());
+                decoded[entry_start + 16..entry_start + 24]
+                    .copy_from_slice(&reference.to_le_bytes());
+                decoded[entry_start + 24..entry_start + 26]
+                    .copy_from_slice(&file_name.header.attribute_id.to_le_bytes());
+            }
+        }
+        if new_attr_len > old_attr_len {
+            let is_last = base
+                .attrs
+                .iter()
+                .all(|attr| attr.header.record_offset <= attr_offset);
+            if !is_last {
+                plan.block(
+                    "invalid_file_name",
+                    Some(number),
+                    "base $ATTRIBUTE_LIST is not the last attribute; cannot extend it",
+                );
+                continue;
+            }
+            let extra = new_attr_len - old_attr_len;
+            decoded[attr_offset + 4..attr_offset + 8]
+                .copy_from_slice(&(new_attr_len as u32).to_le_bytes());
+            let used_size = attr_offset + new_attr_len + 4;
+            decoded[attr_offset + new_attr_len..attr_offset + new_attr_len + 4]
+                .copy_from_slice(&u32::MAX.to_le_bytes());
+            decoded[0x18..0x1C].copy_from_slice(&(used_size as u32).to_le_bytes());
+            let _ = extra;
+        }
+        decoded[attr_offset + 16..attr_offset + 20]
+            .copy_from_slice(&(new_content_len as u32).to_le_bytes());
+        protect_record(&mut decoded)?;
+        let original = volume.raw_record(base_number)?;
+        let ranges = volume.record_ranges(base_number)?;
+        for edit in split_ranges(
+            &ranges,
+            &original,
+            &decoded,
+            "extension-base",
+            &format!(
+                "list FILE_NAME extension {number} in the attribute list of MFT {base_number}"
+            ),
+        ) {
+            plan.add_edit(edit);
+        }
+    }
+    Ok(())
+}
+
+fn file_name_units(key: &[u8]) -> Option<Vec<u16>> {
+    if key.len() < 66 {
+        return None;
+    }
+    let length = usize::from(key[64]);
+    if length == 0 || 66 + length * 2 > key.len() {
+        return None;
+    }
+    Some(
+        key[66..66 + length * 2]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect(),
+    )
+}
+
+fn scan_parent_dirs(
+    volume: &mut Volume,
+    dirs: &[u64],
+    affected_refs: &BTreeSet<u64>,
+    candidates: &mut std::collections::HashMap<(u64, Vec<u16>), BTreeSet<u64>>,
+    scanned: &mut BTreeSet<u64>,
+) {
+    for &dir in dirs {
+        if !scanned.insert(dir) {
+            continue;
+        }
+        let Ok(entries) = directory_index::index_entries(volume, dir) else {
+            continue;
+        };
+        let Ok(record) = volume.file_record(dir) else {
+            continue;
+        };
+        if !(record.header.is_in_use()
+            && record.header.is_base_record()
+            && record.header.is_directory())
+        {
+            continue;
+        }
+        let reference = record.reference(dir);
+        for link in entries {
+            if !affected_refs.contains(&link.target()) || link.parent() != reference {
+                continue;
+            }
+            candidates
+                .entry((link.target(), link.name_utf16().to_vec()))
+                .or_default()
+                .insert(reference);
+        }
+    }
+}
+
+fn plan_parent_references(
+    volume: &mut Volume,
+    report: &Report,
+    plan: &mut Plan,
+) -> Result<()> {
     let affected: BTreeSet<u64> = report
         .all_findings
         .iter()
         .filter(|finding| finding.kind == "invalid_file_name_parent")
         .filter_map(|finding| finding.record)
         .collect();
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let mut affected_refs = BTreeSet::new();
+    let mut needs_inference = false;
+    for &number in &affected {
+        let Ok(record) = volume.file_record(number) else {
+            continue;
+        };
+        let link_ref = if record.header.is_base_record() {
+            record.reference(number)
+        } else {
+            record.header.base_record_reference
+        };
+        affected_refs.insert(link_ref);
+        for attr in record
+            .attrs
+            .iter()
+            .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME && !attr.header.non_resident)
+        {
+            let Ok(content) = record.resident(attr) else {
+                continue;
+            };
+            if content.len() < 8 {
+                continue;
+            }
+            let parent_ref = u64::from_le_bytes(content[..8].try_into().unwrap());
+            let parent_number = parent_ref & crate::check_volume::RECORD_MASK;
+            let valid = volume.file_record(parent_number).is_ok_and(|parent| {
+                parent.header.is_in_use()
+                    && parent.header.is_directory()
+                    && parent.header.is_base_record()
+                    && parent.reference(parent_number) == parent_ref
+            });
+            if !valid {
+                needs_inference = true;
+            }
+        }
+    }
+    let mut candidates: std::collections::HashMap<(u64, Vec<u16>), BTreeSet<u64>> =
+        std::collections::HashMap::new();
+    let mut scanned = BTreeSet::new();
+    if needs_inference {
+        let mut reported_dirs: Vec<u64> = report
+            .all_findings
+            .iter()
+            .filter(|finding| INDEX_KINDS.contains(&finding.kind))
+            .filter_map(|finding| finding.record)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        scan_parent_dirs(volume, &reported_dirs, &affected_refs, &mut candidates, &mut scanned);
+        let mut unresolved = false;
+        for &number in &affected {
+            let Ok(record) = volume.file_record(number) else {
+                continue;
+            };
+            let link_ref = if record.header.is_base_record() {
+                record.reference(number)
+            } else {
+                record.header.base_record_reference
+            };
+            for attr in record
+                .attrs
+                .iter()
+                .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME && !attr.header.non_resident)
+            {
+                let Ok(content) = record.resident(attr) else {
+                    continue;
+                };
+                if content.len() < 8 {
+                    continue;
+                }
+                let parent_ref = u64::from_le_bytes(content[..8].try_into().unwrap());
+                let parent_number = parent_ref & crate::check_volume::RECORD_MASK;
+                let valid = volume.file_record(parent_number).is_ok_and(|parent| {
+                    parent.header.is_in_use()
+                        && parent.header.is_directory()
+                        && parent.header.is_base_record()
+                        && parent.reference(parent_number) == parent_ref
+                });
+                if valid {
+                    continue;
+                }
+                let Some(units) = file_name_units(content) else {
+                    unresolved = true;
+                    continue;
+                };
+                if candidates
+                    .get(&(link_ref, units))
+                    .is_none_or(|refs| refs.is_empty())
+                {
+                    unresolved = true;
+                }
+            }
+        }
+        if unresolved {
+            // Fall back to every live base directory when the reported
+            // directories do not prove the parent.
+            let mut live_dirs = Vec::new();
+            volume.try_visit_slots(|_volume, number, record| {
+                let record = match record {
+                    Ok(Some(record)) => record,
+                    _ => return Ok(()),
+                };
+                if record.header.is_in_use()
+                    && record.header.is_base_record()
+                    && record.header.is_directory()
+                {
+                    live_dirs.push(number);
+                }
+                Ok(())
+            })?;
+            live_dirs.sort_unstable();
+            scan_parent_dirs(volume, &live_dirs, &affected_refs, &mut candidates, &mut scanned);
+        }
+        reported_dirs.clear();
+    }
     for number in affected {
         let record = match volume.file_record(number) {
             Ok(record) => record,
@@ -463,6 +1097,12 @@ fn plan_parent_references(volume: &mut Volume, report: &Report, plan: &mut Plan)
         let original = volume.raw_record(number)?;
         let mut decoded = record.bytes.clone();
         let mut changed = false;
+        let mut ambiguous = false;
+        let link_ref = if record.header.is_base_record() {
+            record.reference(number)
+        } else {
+            record.header.base_record_reference
+        };
         for attr in record
             .attrs
             .iter()
@@ -478,25 +1118,52 @@ fn plan_parent_references(volume: &mut Volume, report: &Report, plan: &mut Plan)
             }
             let parent_ref = u64::from_le_bytes(decoded[start..start + 8].try_into().unwrap());
             let parent_number = parent_ref & crate::check_volume::RECORD_MASK;
-            if let Ok(parent) = volume.file_record(parent_number) {
-                if parent.header.is_in_use()
+            let live_parent = volume.file_record(parent_number).ok().filter(|parent| {
+                parent.header.is_in_use()
                     && parent.header.is_directory()
                     && parent.header.is_base_record()
-                {
-                    let correct = parent.reference(parent_number);
+            });
+            if let Some(parent) = live_parent {
+                let correct = parent.reference(parent_number);
+                if correct != parent_ref {
+                    decoded[start..start + 8].copy_from_slice(&correct.to_le_bytes());
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(units) = file_name_units(record.resident(attr)?) else {
+                continue;
+            };
+            match candidates.get(&(link_ref, units)) {
+                Some(refs) if refs.len() == 1 => {
+                    let correct = *refs.iter().next().unwrap();
                     if correct != parent_ref {
                         decoded[start..start + 8].copy_from_slice(&correct.to_le_bytes());
                         changed = true;
                     }
                 }
+                Some(refs) if refs.len() > 1 => {
+                    ambiguous = true;
+                    plan.block(
+                        "invalid_file_name_parent",
+                        Some(number),
+                        format!(
+                            "multiple live directories carry the same name ({:?})",
+                            refs
+                        ),
+                    );
+                }
+                _ => {}
             }
         }
         if !changed {
-            plan.block(
-                "invalid_file_name_parent",
-                Some(number),
-                "no matching live parent directory could be proven",
-            );
+            if !ambiguous {
+                plan.block(
+                    "invalid_file_name_parent",
+                    Some(number),
+                    "no matching live parent directory could be proven",
+                );
+            }
             continue;
         }
         protect_record(&mut decoded)?;
@@ -594,7 +1261,7 @@ fn plan_mft_allocation(
     plan: &mut Plan,
 ) -> Result<()> {
     let mut set_bits = Vec::new();
-    let mut clear_bits = Vec::new();
+    let mut clear_bits: Vec<u64> = std::mem::take(&mut plan.free_mft_slots);
     for finding in &report.all_findings {
         match finding.kind {
             "mft_record_marked_free" => {
@@ -637,7 +1304,7 @@ fn plan_mft_allocation(
                         Ok(record) => {
                             !record.header.is_in_use()
                                 && record.header.hard_link_count == 0
-                                && record.header.base_record_reference == 0
+                                && mft_slot_unreferenced(volume, &record, number).unwrap_or(false)
                         }
                         Err(_) => false,
                     }
@@ -822,6 +1489,84 @@ fn parse_cluster_range(detail: &str) -> Option<std::ops::Range<u64>> {
     Some(start.parse().ok()?..end.parse().ok()?)
 }
 
+struct PendingExtent {
+    owner: u64,
+    attr_id: u16,
+    attr_offset: usize,
+    attr_len: usize,
+    runs: Vec<DataRun>,
+    overlaps: Vec<std::ops::Range<u64>>,
+    failed: bool,
+}
+
+fn resolved_attr_extents(
+    volume: &mut Volume,
+    base_number: u64,
+    base: &crate::check_volume::Record,
+    attr_id: u16,
+) -> Result<Vec<(u64, crate::parser::attributes::Attribute)>> {
+    use crate::parser::attributes::Attribute;
+    let mut extents: Vec<(u64, Attribute)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |owner: u64, attr: Attribute| {
+        if seen.insert((owner, attr.header.record_offset)) {
+            extents.push((owner, attr));
+        }
+    };
+    for attr in base
+        .attrs
+        .iter()
+        .filter(|attr| attr.header.attribute_id == attr_id && attr.header.non_resident)
+    {
+        add(base_number, attr.clone());
+    }
+    if let Some(list_attr) = base.named(ATTR_ATTRIBUTE_LIST, "")? {
+        let bytes = volume.attribute_bytes(base, list_attr, 16 * 1024 * 1024)?;
+        for entry in parse_attribute_list_strict(&bytes)? {
+            if entry.attribute_id != attr_id || entry.attr_type == ATTR_ATTRIBUTE_LIST {
+                continue;
+            }
+            let target_number = entry.mft_record_number;
+            let record = if target_number == base_number {
+                volume.file_record(base_number)?
+            } else {
+                let target = volume
+                    .file_record(target_number)
+                    .with_context(|| format!("read attribute-list target MFT {target_number}"))?;
+                ensure!(
+                    target.header.is_in_use()
+                        && target.reference(target_number) == entry.mft_reference,
+                    "attribute-list target MFT {target_number} reference mismatch"
+                );
+                ensure!(
+                    target.header.base_record_reference == base.reference(base_number),
+                    "attribute-list target MFT {target_number} has wrong base reference"
+                );
+                target
+            };
+            let matches: Vec<Attribute> = record
+                .attrs
+                .iter()
+                .filter(|attr| {
+                    attr.header.attr_type == entry.attr_type
+                        && attr.header.attribute_id == attr_id
+                        && usize::from(attr.header.name_length) == usize::from(entry.name_length)
+                        && attr
+                            .non_resident
+                            .as_ref()
+                            .map(|extent| extent.start_vcn)
+                            == Some(entry.start_vcn)
+                })
+                .cloned()
+                .collect();
+            if matches.len() == 1 {
+                add(target_number, matches.into_iter().next().unwrap());
+            }
+        }
+    }
+    Ok(extents)
+}
+
 fn plan_cross_links(
     volume: &mut Volume,
     report: &Report,
@@ -862,8 +1607,8 @@ fn plan_cross_links(
     let cluster_count = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
     let cluster_size = u64::from(volume.boot.cluster_size);
     let mut extra_claims: Vec<std::ops::Range<u64>> = Vec::new();
-    let mut edits_by_record: BTreeMap<u64, BTreeMap<u16, Vec<std::ops::Range<u64>>>> =
-        BTreeMap::new();
+
+    let mut ranges_by_claim: BTreeMap<(u64, u16), Vec<std::ops::Range<u64>>> = BTreeMap::new();
     for finding in &report.all_findings {
         if finding.kind != "cross_linked_clusters" {
             continue;
@@ -877,15 +1622,125 @@ fn plan_cross_links(
             );
             continue;
         };
-        edits_by_record
-            .entry(claim_record)
-            .or_default()
-            .entry(claim_attr)
+        ranges_by_claim
+            .entry((claim_record, claim_attr))
             .or_default()
             .push(start..end);
     }
-    let mut quarantine_allocations: BTreeMap<u64, BTreeMap<u16, Vec<(std::ops::Range<u64>, u64)>>> =
-        BTreeMap::new();
+
+    let mut pending: Vec<PendingExtent> = Vec::new();
+    let mut pending_index: BTreeMap<(u64, usize), usize> = BTreeMap::new();
+    for ((claim_record, attr_id), ranges) in ranges_by_claim {
+        let record = match volume.file_record(claim_record) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(claim_record),
+                    format!("claiming record unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        let extents = match resolved_attr_extents(volume, claim_record, &record, attr_id) {
+            Ok(extents) => extents,
+            Err(error) => {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(claim_record),
+                    format!("attribute ID {attr_id}: {error:#}"),
+                );
+                continue;
+            }
+        };
+        if extents.is_empty() {
+            plan.block(
+                "cross_linked_clusters",
+                Some(claim_record),
+                format!("attribute ID {attr_id} is missing or ambiguous"),
+            );
+            continue;
+        }
+        let mut matched = false;
+        for (owner, attr) in extents {
+            let owner_record = match volume.file_record(owner) {
+                Ok(record) => record,
+                Err(error) => {
+                    plan.block(
+                        "cross_linked_clusters",
+                        Some(owner),
+                        format!("claiming record unreadable: {error:#}"),
+                    );
+                    continue;
+                }
+            };
+            let Some(run_bytes) = attr.data_run_bytes(&owner_record.bytes) else {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(owner),
+                    format!("attribute ID {attr_id} has no run list"),
+                );
+                continue;
+            };
+            let runs = match decode_data_runs_strict(run_bytes) {
+                Ok(runs) => runs,
+                Err(error) => {
+                    plan.block(
+                        "cross_linked_clusters",
+                        Some(owner),
+                        format!("attribute ID {attr_id} run list invalid: {error:#}"),
+                    );
+                    continue;
+                }
+            };
+            let mut overlaps = Vec::new();
+            for run in &runs {
+                if run.is_sparse {
+                    continue;
+                }
+                let run_end = run.cluster_offset + run.cluster_count;
+                for range in &ranges {
+                    let start = range.start.max(run.cluster_offset);
+                    let end = range.end.min(run_end);
+                    if start < end {
+                        overlaps.push(start..end);
+                    }
+                }
+            }
+            if overlaps.is_empty() {
+                continue;
+            }
+            matched = true;
+            overlaps.sort_unstable_by_key(|range| range.start);
+            overlaps.dedup();
+            let key = (owner, attr.header.record_offset);
+            if let Some(&index) = pending_index.get(&key) {
+                pending[index].overlaps.extend(overlaps);
+                pending[index].overlaps.sort_unstable_by_key(|range| range.start);
+                pending[index].overlaps.dedup();
+            } else {
+                pending_index.insert(key, pending.len());
+                pending.push(PendingExtent {
+                    owner,
+                    attr_id: attr.header.attribute_id,
+                    attr_offset: attr.header.record_offset,
+                    attr_len: attr.header.length as usize,
+                    runs,
+                    overlaps,
+                    failed: false,
+                });
+            }
+        }
+        if !matched {
+            plan.block(
+                "cross_linked_clusters",
+                Some(claim_record),
+                format!("attribute ID {attr_id} does not cover the cross-linked clusters"),
+            );
+        }
+    }
+
+    let mut replacements: BTreeMap<(usize, u64, u64), u64> = BTreeMap::new();
     if quarantine {
         let bitmap = bitmap.as_mut().unwrap();
         // Mark all existing claims in the working bitmap so free-cluster search
@@ -897,118 +1752,103 @@ fn plan_cross_links(
                 crate::fsck::set_bits(bitmap, start, end);
             }
         }
-        let mut allocation_cursor = 0u64;
-        for (record_number, attrs) in &edits_by_record {
-            for (attr_id, ranges) in attrs {
-                for range in ranges {
-                    let count = range.end - range.start;
-                    let Some(start_cluster) =
-                        find_free_cluster_run(bitmap, cluster_count, count, &mut allocation_cursor)
-                    else {
-                        plan.block(
-                            "cross_linked_clusters",
-                            Some(*record_number),
-                            format!(
-                                "quarantine-copy could not find {count} contiguous free cluster(s) for attribute {attr_id}"
-                            ),
-                        );
-                        continue;
-                    };
-                    // Mark the new clusters allocated in the working $Bitmap.
-                    for cluster in start_cluster..start_cluster + count {
-                        bitmap[(cluster / 8) as usize] |= 1 << (cluster % 8);
-                    }
-                    let mut old_bytes = vec![0; (count * cluster_size) as usize];
-                    volume.read_at(range.start * cluster_size, &mut old_bytes)?;
-                    let mut new_original = vec![0; old_bytes.len()];
-                    volume.read_at(start_cluster * cluster_size, &mut new_original)?;
-                    plan.add_edit(SectorEdit::new(
-                        start_cluster * cluster_size,
-                        new_original,
-                        old_bytes,
-                        "cross-link-copy",
+        for (index, extent) in pending.iter_mut().enumerate() {
+            for range in &extent.overlaps {
+                let needed = range.end - range.start;
+                let Some(start_cluster) = find_free_cluster_run_near(
+                    bitmap,
+                    cluster_count,
+                    needed,
+                    range.start,
+                ) else {
+                    extent.failed = true;
+                    plan.block(
+                        "cross_linked_clusters",
+                        Some(extent.owner),
                         format!(
-                            "copy MFT {record_number} attribute {attr_id} cluster range to quarantine clusters"
+                            "quarantine-copy could not find {needed} contiguous free cluster(s) for attribute {}",
+                            extent.attr_id
                         ),
-                    ));
-                    extra_claims.push(start_cluster..start_cluster + count);
-                    quarantine_allocations
-                        .entry(*record_number)
-                        .or_default()
-                        .entry(*attr_id)
-                        .or_default()
-                        .push((range.clone(), start_cluster));
+                    );
+                    continue;
+                };
+                for cluster in start_cluster..start_cluster + needed {
+                    bitmap[(cluster / 8) as usize] |= 1 << (cluster % 8);
                 }
+                let mut old_bytes = vec![0; (needed * cluster_size) as usize];
+                volume.read_at(range.start * cluster_size, &mut old_bytes)?;
+                let mut new_original = vec![0; old_bytes.len()];
+                volume.read_at(start_cluster * cluster_size, &mut new_original)?;
+                plan.add_edit(SectorEdit::new(
+                    start_cluster * cluster_size,
+                    new_original,
+                    old_bytes,
+                    "cross-link-copy",
+                    format!(
+                        "copy MFT {} attribute {} cluster range to quarantine clusters",
+                        extent.owner, extent.attr_id
+                    ),
+                ));
+                extra_claims.push(start_cluster..start_cluster + needed);
+                replacements.insert((index, range.start, range.end), start_cluster);
             }
         }
     }
 
-    for (record_number, attrs) in edits_by_record {
-        let record = match volume.file_record(record_number) {
+    let mut by_owner: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (index, extent) in pending.iter().enumerate() {
+        by_owner.entry(extent.owner).or_default().push(index);
+    }
+    for (owner, indices) in by_owner {
+        let record = match volume.file_record(owner) {
             Ok(record) => record,
             Err(error) => {
                 plan.block(
                     "cross_linked_clusters",
-                    Some(record_number),
+                    Some(owner),
                     format!("claiming record unreadable: {error:#}"),
                 );
                 continue;
             }
         };
-        let original = volume.raw_record(record_number)?;
+        let original = volume.raw_record(owner)?;
         let mut decoded = record.bytes.clone();
-        for (attr_id, mut ranges) in attrs {
-            let mut matching: Vec<_> = record
-                .attrs
-                .iter()
-                .filter(|attr| attr.header.attribute_id == attr_id && attr.header.non_resident)
-                .collect();
-            if matching.len() != 1 {
-                plan.block(
-                    "cross_linked_clusters",
-                    Some(record_number),
-                    format!("attribute ID {attr_id} is missing or ambiguous"),
-                );
+        let mut owner_changed = false;
+        for index in indices {
+            let extent = &pending[index];
+            if extent.failed {
                 continue;
             }
-            let attr = matching.pop().unwrap();
-            let desc = attr.non_resident.as_ref().unwrap();
-            let run_start = attr.header.record_offset + usize::from(desc.data_runs_offset);
-            let capacity = attr.header.length as usize - usize::from(desc.data_runs_offset);
-            let Some(run_bytes) = attr.data_run_bytes(&record.bytes) else {
+            let Some(attr) = record
+                .attrs
+                .iter()
+                .find(|attr| attr.header.record_offset == extent.attr_offset)
+            else {
                 plan.block(
                     "cross_linked_clusters",
-                    Some(record_number),
-                    format!("attribute ID {attr_id} has no run list"),
+                    Some(owner),
+                    format!("attribute ID {} changed while planning", extent.attr_id),
                 );
                 continue;
             };
-            let runs = match decode_data_runs_strict(run_bytes) {
-                Ok(runs) => runs,
-                Err(error) => {
-                    plan.block(
-                        "cross_linked_clusters",
-                        Some(record_number),
-                        format!("attribute ID {attr_id} run list invalid: {error:#}"),
-                    );
-                    continue;
-                }
+            let Some(desc) = attr.non_resident.as_ref() else {
+                plan.block(
+                    "cross_linked_clusters",
+                    Some(owner),
+                    format!("attribute ID {} is resident", extent.attr_id),
+                );
+                continue;
             };
-            ranges.sort_unstable_by_key(|range| range.start);
-            let allocated_ranges: Vec<(std::ops::Range<u64>, u64)> = quarantine_allocations
-                .get(&record_number)
-                .and_then(|map| map.get(&attr_id))
-                .cloned()
-                .unwrap_or_default();
+            let run_start = attr.header.record_offset + usize::from(desc.data_runs_offset);
             let mut new_runs = Vec::new();
-            for run in runs {
+            for run in &extent.runs {
                 if run.is_sparse {
-                    push_run(&mut new_runs, run);
+                    push_run(&mut new_runs, run.clone());
                     continue;
                 }
                 let mut cursor = run.cluster_offset;
                 let run_end = run.cluster_offset + run.cluster_count;
-                for overlap in &ranges {
+                for overlap in &extent.overlaps {
                     if overlap.end <= cursor || overlap.start >= run_end {
                         continue;
                     }
@@ -1024,39 +1864,30 @@ fn plan_cross_links(
                             },
                         );
                     }
-                    if quarantine {
-                        if let Some((_, replacement)) =
-                            allocated_ranges.iter().find(|(range, _)| {
-                                range.start == overlap.start && range.end == overlap.end
-                            })
-                        {
-                            push_run(
-                                &mut new_runs,
-                                DataRun {
-                                    cluster_offset: *replacement,
-                                    cluster_count: end - start,
-                                    is_sparse: false,
-                                },
-                            );
-                        } else {
-                            push_run(
-                                &mut new_runs,
-                                DataRun {
-                                    cluster_offset: 0,
-                                    cluster_count: end - start,
-                                    is_sparse: true,
-                                },
-                            );
-                        }
+                    let replacement = if quarantine {
+                        replacements
+                            .get(&(index, overlap.start, overlap.end))
+                            .copied()
                     } else {
-                        push_run(
+                        None
+                    };
+                    match replacement {
+                        Some(start_cluster) => push_run(
+                            &mut new_runs,
+                            DataRun {
+                                cluster_offset: start_cluster + (start - overlap.start),
+                                cluster_count: end - start,
+                                is_sparse: false,
+                            },
+                        ),
+                        None => push_run(
                             &mut new_runs,
                             DataRun {
                                 cluster_offset: 0,
                                 cluster_count: end - start,
                                 is_sparse: true,
                             },
-                        );
+                        ),
                     }
                     cursor = end;
                 }
@@ -1072,32 +1903,103 @@ fn plan_cross_links(
                 }
             }
             let encoded = encode_data_runs(&new_runs);
+            let mut capacity = extent.attr_len - usize::from(desc.data_runs_offset);
+            if encoded.len() > capacity {
+                // Grow the run list into free tail space when this is the last
+                // attribute in the MFT record.
+                let is_last = record
+                    .attrs
+                    .iter()
+                    .all(|other| other.header.record_offset <= extent.attr_offset);
+                if is_last {
+                    let attr_end = extent.attr_offset + extent.attr_len;
+                    let free = decoded.len().saturating_sub(attr_end + 4);
+                    let extra = (free / 8) * 8;
+                    let candidate = extent.attr_len + extra;
+                    if extra >= 8 && candidate - usize::from(desc.data_runs_offset) >= encoded.len() {
+                        let new_len = candidate;
+                        let attr_end = extent.attr_offset + extent.attr_len;
+                        decoded[extent.attr_offset + 4..extent.attr_offset + 8]
+                            .copy_from_slice(&(new_len as u32).to_le_bytes());
+                        decoded[attr_end + extra..attr_end + extra + 4]
+                            .copy_from_slice(&u32::MAX.to_le_bytes());
+                        let used_size = attr_end + extra + 4;
+                        decoded[0x18..0x1C].copy_from_slice(&(used_size as u32).to_le_bytes());
+                        capacity = new_len - usize::from(desc.data_runs_offset);
+                    }
+                }
+            }
             if encoded.len() > capacity {
                 plan.block(
                     "cross_linked_clusters",
-                    Some(record_number),
+                    Some(owner),
                     format!(
-                        "attribute ID {attr_id} run list does not fit after sparsifying overlaps"
+                        "attribute ID {} run list does not fit after sparsifying overlaps (need {} bytes, capacity {capacity})",
+                        extent.attr_id,
+                        encoded.len()
                     ),
                 );
                 continue;
             }
             decoded[run_start..run_start + capacity].fill(0);
             decoded[run_start..run_start + encoded.len()].copy_from_slice(&encoded);
+            owner_changed = true;
+        }
+        if !owner_changed {
+            continue;
         }
         protect_record(&mut decoded)?;
-        let ranges = volume.record_ranges(record_number)?;
+        let ranges = volume.record_ranges(owner)?;
         for edit in split_ranges(
             &ranges,
             &original,
             &decoded,
             "cross-link",
-            &format!("replace conflicting runs with sparse holes in MFT {record_number}"),
+            &format!("replace conflicting runs with sparse holes in MFT {owner}"),
         ) {
             plan.add_edit(edit);
         }
     }
     Ok(extra_claims)
+}
+
+fn scan_free_cluster_run(
+    bitmap: &[u8],
+    from: u64,
+    to: u64,
+    needed: u64,
+) -> Option<u64> {
+    let mut cluster = from;
+    while cluster < to {
+        let byte_index = (cluster / 8) as usize;
+        let Some(&byte) = bitmap.get(byte_index) else {
+            break;
+        };
+        let bit_offset = (cluster % 8) as u32;
+        let available = (!byte) & (0xffu8 << bit_offset);
+        if available == 0 {
+            cluster = ((byte_index as u64) + 1) * 8;
+            continue;
+        }
+        let next = (byte_index as u64) * 8 + u64::from(available.trailing_zeros());
+        let start = next;
+        let mut end = start;
+        while end < to && end - start < needed {
+            let b = bitmap
+                .get((end / 8) as usize)
+                .copied()
+                .unwrap_or(0xff);
+            if b & (1 << (end % 8)) != 0 {
+                break;
+            }
+            end += 1;
+        }
+        if end - start == needed {
+            return Some(start);
+        }
+        cluster = end.max(start + 1);
+    }
+    None
 }
 
 fn find_free_cluster_run(
@@ -1109,45 +2011,12 @@ fn find_free_cluster_run(
     if needed == 0 || needed > cluster_count {
         return None;
     }
-    let scan = |from: u64, to: u64| -> Option<u64> {
-        let mut cluster = from;
-        while cluster < to {
-            let byte_index = (cluster / 8) as usize;
-            let Some(&byte) = bitmap.get(byte_index) else {
-                break;
-            };
-            let bit_offset = (cluster % 8) as u32;
-            let available = (!byte) & (0xffu8 << bit_offset);
-            if available == 0 {
-                cluster = ((byte_index as u64) + 1) * 8;
-                continue;
-            }
-            let next = (byte_index as u64) * 8 + u64::from(available.trailing_zeros());
-            let start = next;
-            let mut end = start;
-            while end < to && end - start < needed {
-                let b = bitmap
-                    .get((end / 8) as usize)
-                    .copied()
-                    .unwrap_or(0xff);
-                if b & (1 << (end % 8)) != 0 {
-                    break;
-                }
-                end += 1;
-            }
-            if end - start == needed {
-                return Some(start);
-            }
-            cluster = end.max(start + 1);
-        }
-        None
-    };
-    if let Some(found) = scan(*cursor, cluster_count) {
+    if let Some(found) = scan_free_cluster_run(bitmap, *cursor, cluster_count, needed) {
         *cursor = found + needed;
         return Some(found);
     }
     if *cursor != 0 {
-        if let Some(found) = scan(0, *cursor) {
+        if let Some(found) = scan_free_cluster_run(bitmap, 0, *cursor, needed) {
             *cursor = found + needed;
             return Some(found);
         }
@@ -1155,9 +2024,42 @@ fn find_free_cluster_run(
     None
 }
 
+/// Find a free cluster run close to `preferred` so a rewritten run list keeps
+/// its relative offsets small enough to fit the attribute record.
+fn find_free_cluster_run_near(
+    bitmap: &[u8],
+    cluster_count: u64,
+    needed: u64,
+    preferred: u64,
+) -> Option<u64> {
+    if needed == 0 || needed > cluster_count {
+        return None;
+    }
+    let preferred = preferred.min(cluster_count.saturating_sub(1));
+    let window = 4_000_000u64.min(cluster_count);
+    let lo = preferred.saturating_sub(window);
+    let hi = (preferred + window).min(cluster_count);
+    let before = scan_free_cluster_run(bitmap, lo, preferred, needed);
+    let after = scan_free_cluster_run(bitmap, preferred, hi, needed);
+    match (before, after) {
+        (Some(a), Some(b)) => Some(if preferred - a <= b - preferred { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => scan_free_cluster_run(bitmap, 0, lo, needed)
+            .or_else(|| scan_free_cluster_run(bitmap, hi, cluster_count, needed)),
+    }
+}
+
 fn push_run(runs: &mut Vec<DataRun>, run: DataRun) {
     if let Some(last) = runs.last_mut() {
         if last.is_sparse && run.is_sparse {
+            last.cluster_count += run.cluster_count;
+            return;
+        }
+        if !last.is_sparse
+            && !run.is_sparse
+            && last.cluster_offset + last.cluster_count == run.cluster_offset
+        {
             last.cluster_count += run.cluster_count;
             return;
         }
@@ -1201,6 +2103,7 @@ fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {
         "claimed_clusters_marked_free",
         "mft_mirror_mismatch",
         "invalid_extension_base",
+        "invalid_file_name",
         "invalid_file_name_parent",
         "cross_linked_clusters",
         "unclaimed_allocated_clusters",
@@ -1541,5 +2444,59 @@ impl WriteTarget {
             #[cfg(target_os = "macos")]
             claim,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_run_merges_adjacent_physical_runs() {
+        let mut runs = Vec::new();
+        push_run(
+            &mut runs,
+            DataRun {
+                cluster_offset: 10,
+                cluster_count: 3,
+                is_sparse: false,
+            },
+        );
+        push_run(
+            &mut runs,
+            DataRun {
+                cluster_offset: 13,
+                cluster_count: 2,
+                is_sparse: false,
+            },
+        );
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].cluster_offset, 10);
+        assert_eq!(runs[0].cluster_count, 5);
+    }
+
+    #[test]
+    fn free_cluster_run_prefers_a_run_near_the_preferred_cluster() {
+        let mut bitmap = vec![0xffu8; 1024];
+        // Clear clusters 500..520 and 4000..4020 (both 20 clusters).
+        for cluster in (500..520).chain(4000..4020) {
+            bitmap[cluster / 8] &= !(1 << (cluster % 8));
+        }
+        let near = find_free_cluster_run_near(&bitmap, 8192, 20, 3950).unwrap();
+        assert_eq!(near, 4000, "closest free run must be selected");
+        let near = find_free_cluster_run_near(&bitmap, 8192, 20, 450).unwrap();
+        assert_eq!(near, 500);
+    }
+
+    #[test]
+    fn file_name_units_reads_utf16_name() {
+        let mut key = vec![0u8; 66 + 4];
+        key[64] = 2;
+        key[65] = 1;
+        for (index, unit) in "Hi".encode_utf16().enumerate() {
+            key[66 + index * 2..68 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(file_name_units(&key).unwrap(), "Hi".encode_utf16().collect::<Vec<_>>());
+        assert!(file_name_units(&key[..65]).is_none());
     }
 }

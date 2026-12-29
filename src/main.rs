@@ -1,5 +1,6 @@
 mod allocation_repair;
 mod check_volume;
+mod diag;
 mod directory_index;
 #[allow(dead_code)]
 mod extractor;
@@ -200,6 +201,42 @@ enum Commands {
         #[arg(long)]
         max_edits: Option<usize>,
         /// Print the plan/result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Dump structural facts about individual MFT records without writing.
+    DiagRecord {
+        /// NTFS partition image or macOS partition device.
+        source: PathBuf,
+        /// MFT record numbers to inspect (repeatable).
+        #[arg(long = "record", required = true)]
+        records: Vec<u64>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Dump a directory's $I30 tree and live key volume without writing.
+    DiagIndex {
+        /// NTFS partition image or macOS partition device.
+        source: PathBuf,
+        /// MFT directory record numbers to inspect (repeatable).
+        #[arg(long = "record", required = true)]
+        records: Vec<u64>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Dump extension-record base checks without writing.
+    DiagExtension {
+        /// NTFS partition image or macOS partition device.
+        source: PathBuf,
+        /// MFT record numbers to inspect (repeatable).
+        #[arg(long = "record", required = true)]
+        records: Vec<u64>,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -423,6 +460,30 @@ fn main() -> Result<()> {
             if !clean {
                 std::process::exit(2);
             }
+        }
+
+        Commands::DiagExtension {
+            source,
+            records,
+            json,
+        } => {
+            diag::diagnose_extension(&source, &records, json)?;
+        }
+
+        Commands::DiagIndex {
+            source,
+            records,
+            json,
+        } => {
+            diag::diagnose_index(&source, &records, json)?;
+        }
+
+        Commands::DiagRecord {
+            source,
+            records,
+            json,
+        } => {
+            diag::diagnose(&source, &records, json)?;
         }
 
         Commands::RestoreRepair { source, backup } => {

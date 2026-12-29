@@ -78,6 +78,10 @@ impl Link {
     pub(crate) fn display_name(&self) -> String {
         self.name.display()
     }
+
+    pub(crate) fn name_utf16(&self) -> &[u16] {
+        &self.name.utf16
+    }
 }
 
 struct Entry {
@@ -388,9 +392,18 @@ pub(crate) fn resolve_index_attributes(
     let mut allocation_owner = None;
     if !allocation_extents.is_empty() {
         let mut stream = Stream::default();
-        for (start_vcn, (record_number, attr_id, record, attr)) in &allocation_extents {
+        for (index, (start_vcn, (record_number, attr_id, record, attr))) in
+            allocation_extents.iter().enumerate()
+        {
             let _ = start_vcn;
-            stream.append(record, attr, &volume.boot)?;
+            // Continuation extents of `$I30` INDEX_ALLOCATION may carry legacy
+            // attribute flag bits with zero sizes after journal-only recovery;
+            // their run lists and VCN ranges still describe the stream.
+            if index == 0 {
+                stream.append(record, attr, &volume.boot)?;
+            } else {
+                stream.append_metadata_extent(record, attr, &volume.boot)?;
+            }
             if allocation_owner.is_none() {
                 allocation_owner = Some((*record_number, *attr_id));
             }
@@ -1026,6 +1039,66 @@ fn collect_file_name_keys(
         visit(Link { reference, name }, &key[..size]);
     }
     Ok(())
+}
+
+
+/// Read every live index entry of one directory without validating backlinks.
+/// Used to prove a missing FILE_NAME parent from the live directory indexes.
+pub(crate) fn index_entries(volume: &mut Volume, number: u64) -> Result<Vec<Link>> {
+    let directory = volume.file_record(number)?;
+    ensure!(
+        directory.header.is_in_use()
+            && directory.header.is_directory()
+            && directory.header.is_base_record(),
+        "MFT record {number} is not a live directory"
+    );
+    let resolved = resolve_index_attributes(volume, &directory, number)?;
+    let root = Node::parse(
+        resolved
+            .root_data
+            .get(16..)
+            .context("truncated INDEX_ROOT")?,
+    )
+    .context("invalid $I30 INDEX_ROOT")?;
+    let mut links: Vec<Link> = root.entries.into_iter().map(|entry| entry.link).collect();
+    let Some(blocks) = resolved.allocation else {
+        return Ok(links);
+    };
+    let index_size = volume.boot.index_record_size as usize;
+    let block_size = u64::from(volume.boot.index_record_size);
+    let vcn_size = if block_size >= u64::from(volume.boot.cluster_size) {
+        u64::from(volume.boot.cluster_size)
+    } else {
+        u64::from(volume.boot.bytes_per_sector)
+    };
+    let mut seen = HashSet::new();
+    let mut pending = root.children;
+    while let Some(vcn) = pending.pop() {
+        let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
+        let slot = offset / block_size;
+        ensure!(
+            offset.is_multiple_of(block_size) && offset < blocks.len() && seen.insert(slot),
+            "index child VCN {vcn} points outside allocated blocks"
+        );
+        let mut bytes = vec![0; index_size];
+        volume
+            .read_stream(&blocks, offset, &mut bytes)
+            .with_context(|| format!("read INDX VCN {vcn}"))?;
+        ensure!(&bytes[..4] == b"INDX", "invalid INDX signature at VCN {vcn}");
+        ensure!(
+            read_u64_le(&bytes, 16)? == vcn,
+            "incorrect INDX block VCN {vcn}"
+        );
+        let header = 24;
+        let first = read_u32_le(&bytes, header)? as usize;
+        strict_fixups(&mut bytes, 40, header + first)
+            .with_context(|| format!("invalid INDX fixup at VCN {vcn}"))?;
+        let node = Node::parse(&bytes[header..])
+            .with_context(|| format!("invalid INDX node at VCN {vcn}"))?;
+        links.extend(node.entries.into_iter().map(|entry| entry.link));
+        pending.extend(node.children);
+    }
+    Ok(links)
 }
 
 pub fn repair_copy(source: &Path, number: u64, output: Option<&Path>) -> Result<()> {
