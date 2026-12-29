@@ -411,3 +411,67 @@ fn repair_all_in_place_updates_the_read_cache_after_edits() {
     let fresh = run(&["fsck", "--check", path(&input)]);
     assert_eq!(fresh.status.code(), Some(2), "{}", text(&fresh));
 }
+
+#[test]
+fn repair_all_caches_parsed_directory_indexes() {
+    let scratch = Scratch::new();
+    let input = scratch.join("parent.img");
+    let cache = scratch.join("reads.cache");
+    let sidecar = scratch.join("reads.cache.index");
+    let mut image = common::volume_check_image(&input, false, false, false);
+    let file_name = |record: usize| common::MFT + record * common::RECORD + 56 + 24;
+    // Point record 10's parent at a dead directory, so only a live directory
+    // index entry can prove the real parent during inference.
+    common::put64(&mut image, file_name(10), 9u64 | (1u64 << 48));
+    fs::write(&input, &image).unwrap();
+
+    let first = run(&["repair-all", path(&input), "--json", "--cache", path(&cache)]);
+    let plan: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(
+        plan["phases"]["file-name-parent"]["edits"].as_u64().unwrap() > 0,
+        "{}",
+        text(&first)
+    );
+    assert!(sidecar.exists(), "{}", text(&first));
+
+    // Break the directory index entry that proves record 10's parent.
+    let mut damaged = fs::read(&input).unwrap();
+    let needle: Vec<u8> = "Other.txt"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let index_end = common::INDEX + 4096;
+    let pos = common::INDEX
+        + damaged[common::INDEX..index_end]
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("Other.txt index entry");
+    damaged[pos + 2] ^= 0x01;
+    fs::write(&input, &damaged).unwrap();
+
+    // Drop only the read cache: the index sidecar still serves the parsed root
+    // entries even though the rebuilt read cache now sees the changed index.
+    fs::remove_file(&cache).unwrap();
+    let cached = run(&["repair-all", path(&input), "--json", "--cache", path(&cache)]);
+    let cached_plan: serde_json::Value = serde_json::from_slice(&cached.stdout).unwrap();
+    assert!(
+        cached_plan["phases"]["file-name-parent"]["edits"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{}",
+        text(&cached)
+    );
+    let fresh = run(&["repair-all", path(&input), "--json"]);
+    let fresh_plan: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert!(
+        fresh_plan["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocked| blocked["kind"] == "invalid_file_name_parent"),
+        "{}",
+        text(&fresh)
+    );
+}
+

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::check_volume::{
     bit, open_source, protect_record, strict_fixups, Record, Stream, Volume, ATTR_BITMAP,
@@ -30,7 +30,7 @@ mod rebuild;
 pub(crate) use rebuild::leaf_ranges;
 pub(crate) use rebuild::{collect_all_keys, plan_rebuild_index, rebuild_copy};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Name {
     parent: u64,
     namespace: u8,
@@ -60,7 +60,7 @@ impl Name {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Link {
     reference: u64,
     name: Name,
@@ -1044,7 +1044,22 @@ fn collect_file_name_keys(
 
 /// Read every live index entry of one directory without validating backlinks.
 /// Used to prove a missing FILE_NAME parent from the live directory indexes.
+/// Parse one live directory's `$I30` index entries, serving repeated passes
+/// from the parsed-index cache and recording this directory's dependencies.
 pub(crate) fn index_entries(volume: &mut Volume, number: u64) -> Result<Vec<Link>> {
+    if let Some(bytes) = volume.cached_index_entries(number)? {
+        return bincode::deserialize(&bytes).context("decode cached directory index");
+    }
+    volume.begin_read_tracking();
+    let result = compute_index_entries(volume, number);
+    let deps = volume.end_read_tracking();
+    let links = result?;
+    let payload = bincode::serialize(&links).context("encode directory index entries")?;
+    volume.store_index_entries(number, &payload, &deps)?;
+    Ok(links)
+}
+
+fn compute_index_entries(volume: &mut Volume, number: u64) -> Result<Vec<Link>> {
     let directory = volume.file_record(number)?;
     ensure!(
         directory.header.is_in_use()

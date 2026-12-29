@@ -7,6 +7,7 @@ mod extractor;
 mod fsck;
 mod fsck_log;
 mod image_repair;
+mod index_cache;
 mod journal_repair;
 mod link_repair;
 #[cfg(target_os = "macos")]

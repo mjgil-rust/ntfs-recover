@@ -2315,19 +2315,11 @@ fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
             },
         )?;
     }
+    // Verify every planned edit against the target before writing anything, so
+    // a stale plan (for example from a read cache over a modified volume) fails
+    // without leaving a partially applied repair.
+    verify_target_edits(&mut target.file, &plan.edits, file_len)?;
     for edit in &plan.edits {
-        ensure!(
-            edit.offset + edit.replacement.len() as u64 <= file_len,
-            "edit outside target"
-        );
-        target.file.seek(SeekFrom::Start(edit.offset))?;
-        let mut current = vec![0; edit.original.len()];
-        target.file.read_exact(&mut current)?;
-        ensure!(
-            current == edit.original,
-            "target changed at offset {:#x} during repair",
-            edit.offset
-        );
         target.file.seek(SeekFrom::Start(edit.offset))?;
         target.file.write_all(&edit.replacement)?;
     }
@@ -2340,11 +2332,30 @@ fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     target.file.sync_all()?;
     if let Some(path) = &opts.cache {
-        let edits = plan
+        let edits: Vec<(u64, u64)> = plan
             .edits
             .iter()
-            .map(|edit| (edit.offset, edit.replacement.len() as u64));
-        crate::read_cache::update_after_edits(path, &mut target.file, edits)?;
+            .map(|edit| (edit.offset, edit.replacement.len() as u64))
+            .collect();
+        crate::read_cache::update_after_edits(path, &mut target.file, &edits)?;
+    }
+    Ok(())
+}
+
+fn verify_target_edits(file: &mut File, edits: &[SectorEdit], file_len: u64) -> Result<()> {
+    for edit in edits {
+        ensure!(
+            edit.offset + edit.replacement.len() as u64 <= file_len,
+            "edit outside target"
+        );
+        file.seek(SeekFrom::Start(edit.offset))?;
+        let mut current = vec![0; edit.original.len()];
+        file.read_exact(&mut current)?;
+        ensure!(
+            current == edit.original,
+            "target changed at offset {:#x} during repair",
+            edit.offset
+        );
     }
     Ok(())
 }
@@ -2415,11 +2426,12 @@ pub(crate) fn restore_backup(
     #[cfg(not(target_os = "macos"))]
     target.file.sync_all()?;
     if let Some(path) = cache {
-        let edits = backup
+        let edits: Vec<(u64, u64)> = backup
             .edits
             .iter()
-            .map(|edit| (edit.offset, edit.original.len() as u64));
-        crate::read_cache::update_after_edits(path, &mut target.file, edits)?;
+            .map(|edit| (edit.offset, edit.original.len() as u64))
+            .collect();
+        crate::read_cache::update_after_edits(path, &mut target.file, &edits)?;
     }
     Ok(())
 }
@@ -2507,6 +2519,45 @@ mod tests {
         assert_eq!(near, 4000, "closest free run must be selected");
         let near = find_free_cluster_run_near(&bitmap, 8192, 20, 450).unwrap();
         assert_eq!(near, 500);
+    }
+
+    #[test]
+    fn execute_in_place_verifies_all_edits_before_writing_any() {
+        let dir = std::env::temp_dir().join(format!("ntfs-exec-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let image = dir.join("image.bin");
+        let mut bytes = vec![0u8; 4096];
+        bytes[0..4].copy_from_slice(b"AAAA");
+        bytes[100..104].copy_from_slice(b"CCCC");
+        std::fs::write(&image, &bytes).unwrap();
+        let mut plan = Plan::default();
+        plan.add_edit(SectorEdit::new(
+            0,
+            b"AAAA".to_vec(),
+            b"BBBB".to_vec(),
+            "test",
+            "first edit",
+        ));
+        plan.add_edit(SectorEdit::new(
+            100,
+            b"XXXX".to_vec(),
+            b"YYYY".to_vec(),
+            "test",
+            "stale edit",
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&image)
+            .unwrap();
+        let error = verify_target_edits(&mut file, &plan.edits, 4096).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("target changed at offset 0x64"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&image).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

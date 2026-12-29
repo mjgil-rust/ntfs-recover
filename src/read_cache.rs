@@ -52,39 +52,71 @@ pub(crate) struct ReadCache {
     end: u64,
 }
 
-fn codec() -> impl Options {
+pub(crate) fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(64 * 1024 * 1024)
         .reject_trailing_bytes()
 }
 
-fn checksum(bytes: &[u8]) -> u64 {
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, b| {
         (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
 }
 
-fn read_header(file: &mut File) -> Result<(CacheHeader, u64)> {
+/// Sidecar path for parsed metadata caches derived from a read cache path.
+pub(crate) fn sidecar_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".index");
+    std::path::PathBuf::from(name)
+}
+
+/// Read a cache file header frame (`magic`, length, payload, checksum).
+pub(crate) fn read_header_frame(file: &mut File, magic: &[u8; 8]) -> Result<(Vec<u8>, u64)> {
     file.seek(SeekFrom::Start(0))?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)
-        .context("read read-cache header")?;
-    ensure!(&magic == MAGIC, "not a rust-ntfs-recover read cache");
+    let mut found = [0u8; 8];
+    file.read_exact(&mut found).context("read cache header")?;
+    ensure!(
+        &found == magic,
+        "not a rust-ntfs-recover cache file for {}",
+        String::from_utf8_lossy(magic)
+    );
     let mut word = [0u8; 8];
     file.read_exact(&mut word)?;
     let len = u64::from_le_bytes(word);
     ensure!(
         (1..=64 * 1024 * 1024).contains(&len),
-        "invalid read-cache header length"
+        "invalid cache header length"
     );
     let mut bytes = vec![0; len as usize];
     file.read_exact(&mut bytes)?;
     file.read_exact(&mut word)?;
     ensure!(
         checksum(&bytes) == u64::from_le_bytes(word),
-        "read-cache header checksum mismatch"
+        "cache header checksum mismatch"
     );
+    Ok((bytes, 8 + 8 + len + 8))
+}
+
+/// Write a cache file header frame and return its encoded length.
+pub(crate) fn write_header_frame(
+    file: &mut File,
+    magic: &[u8; 8],
+    payload: &[u8],
+) -> Result<u64> {
+    let mut frame = Vec::with_capacity(payload.len() + 24);
+    frame.extend_from_slice(magic);
+    frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(&checksum(payload).to_le_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&frame)?;
+    Ok(frame.len() as u64)
+}
+
+fn read_header(file: &mut File) -> Result<(CacheHeader, u64)> {
+    let (bytes, header_len) = read_header_frame(file, MAGIC)?;
     let header: CacheHeader = codec()
         .deserialize(&bytes)
         .context("decode read-cache header")?;
@@ -93,26 +125,15 @@ fn read_header(file: &mut File) -> Result<(CacheHeader, u64)> {
         "unsupported read-cache version {}",
         header.version
     );
-    Ok((header, 8 + 8 + len + 8))
+    Ok((header, header_len))
 }
 
 fn encode_header(header: &CacheHeader) -> Result<Vec<u8>> {
-    let bytes = codec()
-        .serialize(header)
-        .context("encode read-cache header")?;
-    let mut frame = Vec::with_capacity(bytes.len() + 24);
-    frame.extend_from_slice(MAGIC);
-    frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    frame.extend_from_slice(&bytes);
-    frame.extend_from_slice(&checksum(&bytes).to_le_bytes());
-    Ok(frame)
+    codec().serialize(header).context("encode read-cache header")
 }
 
 fn write_header(file: &mut File, header: &CacheHeader) -> Result<u64> {
-    let frame = encode_header(header)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&frame)?;
-    Ok(frame.len() as u64)
+    write_header_frame(file, MAGIC, &encode_header(header)?)
 }
 
 impl ReadCache {
@@ -406,13 +427,13 @@ impl ReadCache {
             version: HEADER_VERSION,
             identity: identity.clone(),
         };
-        let frame = encode_header(&header)?;
+        let payload = encode_header(&header)?;
+        let expected = 8 + 8 + payload.len() as u64 + 8;
         ensure!(
-            frame.len() as u64 == self.header_len,
+            expected == self.header_len,
             "read-cache header size changed; remove the cache to rebuild it"
         );
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&frame)?;
+        write_header_frame(&mut self.file, MAGIC, &payload)?;
         self.identity = identity;
         Ok(())
     }
@@ -434,17 +455,20 @@ impl Drop for ReadCache {
 pub(crate) fn update_after_edits(
     path: &Path,
     source: &mut File,
-    edits: impl Iterator<Item = (u64, u64)>,
+    edits: &[(u64, u64)],
 ) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
+    if path.exists() {
+        let mut cache = ReadCache::open_for_update(path)?;
+        for &(offset, len) in edits {
+            cache.invalidate(offset, len)?;
+        }
+        cache.refresh_identity(source)?;
+        cache.sync()?;
     }
-    let mut cache = ReadCache::open_for_update(path)?;
-    for (offset, len) in edits {
-        cache.invalidate(offset, len)?;
+    let sidecar = sidecar_path(path);
+    if sidecar.exists() {
+        crate::index_cache::invalidate_after_edits(&sidecar, source, edits)?;
     }
-    cache.refresh_identity(source)?;
-    cache.sync()?;
     Ok(())
 }
 
@@ -530,7 +554,7 @@ mod tests {
             file.write_all(&[9u8; 64]).unwrap();
         }
         let mut source = OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        update_after_edits(&cache_path, &mut source, [(0u64, 100u64)].into_iter()).unwrap();
+        update_after_edits(&cache_path, &mut source, &[(0u64, 100u64)]).unwrap();
 
         let mut cache = ReadCache::open(&mut source, &cache_path).unwrap();
         let mut got = vec![0u8; 4096];

@@ -128,8 +128,9 @@ pass. Pass `--cache <file>` (a global flag) to record those reads in a local
 file and serve them from disk on the next pass. The cache is bound to the
 volume identity (size, boot sector and both MFT bootstrap records); repairing
 in place invalidates the edited ranges and refreshes that identity, and a cache
-recorded from a different volume state is refused. Remove the file to rebuild
-it.
+recorded from a different volume state is refused. Remove the file (and its
+`.index` parsed-directory sidecar) to rebuild. Use a cache only while the
+volume is unmounted and keep it unmounted between planning and execution.
 
 ```sh
 sudo rust-ntfs-recover fsck --check /dev/rdiskNsM --cache reads.cache

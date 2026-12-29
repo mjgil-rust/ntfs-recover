@@ -129,10 +129,49 @@ Troubleshooting:
 | `not a rust-ntfs-recover read cache`, `read-cache header checksum mismatch`, `unsupported read-cache version` | Wrong or corrupted file. Delete it. |
 | `read-cache header size changed; remove the cache to rebuild it` | Source geometry changed (different record size/volume). Delete it. |
 | `No space left on device (os error 28)` during the first cached pass | Free space or point `--cache` at another disk; the cache is append-only and has no size cap. |
+| `target changed at offset … during repair` | The device no longer matches the plan's original bytes (stale cache, external writer, or edits already applied by an earlier partial run). Pre-write verification aborts before writing anything; delete the cache, unmount the volume, and rerun from a fresh scan. |
 | Cache seems stale after journal replay | `journal_repair::replay_in_place` writes outside the cache's invalidation path. Run without `--cache` (or delete the cache) after a replay. |
 
 Current 2 TB path: `/Users/malcom/ntfs-repair-backups/read-cache-2tb.bin`, used
 by `fix-2tb-drive.sh`.
+
+### Parsed directory index cache (`<cache>.index`)
+
+Parent-reference inference (`plan_parent_references` → `scan_parent_dirs` in
+`src/repair_all.rs`) parses every live directory's `$I30` index through
+`directory_index::index_entries`, which costs ~12 min CPU on the 2 TB volume
+even when the bytes are already in the read cache. A sidecar file
+`<cache>.index` (`src/index_cache.rs`) stores the serialized `Vec<Link>` per
+directory (`bincode`, zstd-compressed) together with the physical source ranges
+(`read_at` offsets tracked during the parse) that the result depended on.
+
+- It uses the same volume identity header as the read cache (`RNTFSIX1` magic)
+  and is created/opened whenever `--cache` is passed.
+- `index_entries` returns the cached links when present and otherwise tracks
+  the reads, parses, and appends `[number, deps, payload]`.
+- In-place `repair-all --execute` and `restore-repair` invalidate every cached
+  directory whose dependency ranges overlap an edited range (and refresh the
+  identity), so only changed directories are re-parsed on the next run.
+- Deleting `<cache>` but keeping `<cache>.index` is supported (the sidecar
+  still serves parsed entries); delete both when the volume changed outside
+  the tool.
+
+### Cached scans require an unmounted volume
+
+A cached plan is only coherent while the source cannot change between the scan
+and the write:
+
+1. **Unmount before any `--cache` run** (dry run or execute) and do not remount
+   between planning and execution.
+2. A dry run under a read-write `ntfs-3g` mount can race macOS background
+   writers; the 2026-12-29 run failed with
+   `target changed at offset 0x3a38207000 during repair` because metadata
+   (bitmap/MFT) changed while the cache was being populated.
+3. `execute_in_place` now verifies **every** edit's `original` bytes before it
+   writes any of them, so a stale plan fails without leaving a partially
+   applied repair (it used to abort mid-loop after writing earlier edits).
+4. After any failure of that kind, delete the read cache and its sidecar; the
+   cached view and the device have diverged and cannot be reconciled cheaply.
 
 ## 5. Repair execution, backup, and restore
 
@@ -207,7 +246,7 @@ meant to change (most repair tests do this).
 | repair planning/execution | `src/repair_all.rs` (`plan_*`, `execute_in_place`, `update_after_edits`, backup/restore), `src/repair_plan.rs` (`SectorEdit`) |
 | other repair paths | `src/allocation_repair.rs`, `src/link_repair.rs`, `src/journal_repair.rs`, `src/repairer.rs`, `src/image_repair.rs` |
 | scanning/extraction | `src/scanner.rs`, `src/scan_cache.rs`, `src/rebuilder.rs`, `src/extractor.rs` |
-| platform | `src/macos_disk.rs`, `src/diag.rs`, `src/read_cache.rs` |
+| platform | `src/macos_disk.rs`, `src/diag.rs`, `src/read_cache.rs`, `src/index_cache.rs` |
 
 ## 9. Known gotchas
 

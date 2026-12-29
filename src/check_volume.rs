@@ -32,6 +32,8 @@ pub struct Volume {
     mft_extents: Vec<(u64, u16)>,
     overlay: Vec<(u64, Vec<u8>)>,
     cache: Option<crate::read_cache::ReadCache>,
+    index_cache: Option<crate::index_cache::IndexCache>,
+    tracked_reads: Option<Vec<(u64, u64)>>,
 }
 
 #[derive(Clone, Default)]
@@ -359,11 +361,15 @@ impl Volume {
         forward_only: bool,
         cache: Option<&Path>,
     ) -> Result<Self> {
-        let cache = match cache {
-            Some(path) => Some(crate::read_cache::ReadCache::open(&mut file, path)?),
-            None => None,
+        let (cache, index_cache) = match cache {
+            Some(path) => {
+                let cache = crate::read_cache::ReadCache::open(&mut file, path)?;
+                let index_cache = crate::index_cache::IndexCache::open(&mut file, path)?;
+                (Some(cache), Some(index_cache))
+            }
+            None => (None, None),
         };
-        Self::open_with(file, forward_only, Vec::new(), cache)
+        Self::open_with(file, forward_only, Vec::new(), cache, index_cache)
     }
 
     pub(crate) fn open_with_overlay(
@@ -371,7 +377,7 @@ impl Volume {
         forward_only: bool,
         overlay: Vec<(u64, Vec<u8>)>,
     ) -> Result<Self> {
-        Self::open_with(file, forward_only, overlay, None)
+        Self::open_with(file, forward_only, overlay, None, None)
     }
 
     fn open_with(
@@ -379,6 +385,7 @@ impl Volume {
         forward_only: bool,
         overlay: Vec<(u64, Vec<u8>)>,
         cache: Option<crate::read_cache::ReadCache>,
+        index_cache: Option<crate::index_cache::IndexCache>,
     ) -> Result<Self> {
         let (bytes, device_block) = geometry(&file)?;
         let mut boot_bytes = vec![0; device_block.max(512) as usize];
@@ -419,6 +426,8 @@ impl Volume {
             mft_extents: Vec::new(),
             overlay,
             cache,
+            index_cache,
+            tracked_reads: None,
         };
         let mut bytes = vec![0; record_size];
         volume.read_at(start, &mut bytes)?;
@@ -975,6 +984,56 @@ impl Volume {
         self.overlay = patch.into_iter().collect();
     }
 
+    /// Start recording the source ranges that later reads depend on.
+    pub(crate) fn begin_read_tracking(&mut self) {
+        self.tracked_reads = Some(Vec::new());
+    }
+
+    /// Stop recording and return the merged dependency ranges (`start`, `end`).
+    pub(crate) fn end_read_tracking(&mut self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .tracked_reads
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(offset, len)| (offset, offset.saturating_add(len)))
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        merged
+    }
+
+    pub(crate) fn cached_index_entries(&mut self, number: u64) -> Result<Option<Vec<u8>>> {
+        match self.index_cache.as_mut() {
+            Some(cache) => cache.get(number),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn store_index_entries(
+        &mut self,
+        number: u64,
+        payload: &[u8],
+        deps: &[(u64, u64)],
+    ) -> Result<()> {
+        if let Some(cache) = self.index_cache.as_mut() {
+            cache.put(number, payload, deps)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
         let end = offset
             .checked_add(bytes.len() as u64)
@@ -991,6 +1050,9 @@ impl Volume {
             if let Some(cache) = self.cache.as_mut() {
                 cache.store(offset, bytes)?;
             }
+        }
+        if let Some(tracked) = self.tracked_reads.as_mut() {
+            tracked.push((offset, bytes.len() as u64));
         }
         for (start, replacement) in &self.overlay {
             let first = offset.max(*start);
