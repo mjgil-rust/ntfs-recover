@@ -234,6 +234,13 @@ meant to change (most repair tests do this).
 - Mount: Mounty + `/opt/homebrew/bin/ntfs-3g` at `~/.mounty/2tb`; after a USB
   re-enumeration macOS may mount the volume read-only via fskit. Never run
   `--execute` while mounted; remount after success.
+- macOS can also auto-mount an unmounted volume on **session unlock**
+  (`diskarbitrationd: Lock notification received - device is unlocked` →
+  `mounted disk`), mid-scan. Hold a Disk Arbitration mount-approval dissenter
+  (`scripts/ntfs-block-mounts.c`) for the whole scan/repair/verify window and
+  kill it only before the intentional remount; `repair-all` also holds an
+  exclusive DA claim from before the preflight scan. See
+  [`MACOS_MOUNT_BLOCKING.md`](MACOS_MOUNT_BLOCKING.md).
 - USB throughput on this drive has been ~30–40 MB/s: an uncached `fsck` or
   `repair-all` pass over 10M MFT slots + 826k directory indexes takes ~25–50
   min (an `--execute` run does preflight and post-verify passes). With a warm

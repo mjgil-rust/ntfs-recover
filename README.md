@@ -422,6 +422,10 @@ Notably absent: `ntfs` crate, `byteorder` (uses stdlib `from_le_bytes`), `nom`/`
 - [`docs/NTFS_SPEC_ASSESSMENT.md`](docs/NTFS_SPEC_ASSESSMENT.md) — what a full
   NTFS specification would require, scope tiers, effort estimates, and the
   recommended repair-subset spec next step.
+- [`docs/MACOS_MOUNT_BLOCKING.md`](docs/MACOS_MOUNT_BLOCKING.md) — how to stop
+  macOS from auto-mounting a volume during repair (Disk Arbitration mount
+  approval dissenter helper `scripts/ntfs-block-mounts.c`, the in-tool
+  exclusive claim, `/etc/fstab` `noauto`, and diagnostics).
 - [`DEBUGGING.md`](DEBUGGING.md) — historical narrative of the first MFT
   bootstrap repair.
 
