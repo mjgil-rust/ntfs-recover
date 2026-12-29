@@ -254,6 +254,15 @@ meant to change (most repair tests do this).
   boundary key between adjacent children and point at the left child; the
   terminal entry points at the right-most child. Rebuilding previously
   duplicated leaf keys as separators (fixed in commit `441d9aa`).
+- Raw devices (`/dev/rdiskNsM`) require block-aligned reads and writes. Edit
+  ranges that are sub-sector (for example a 624-byte extension-base edit) fail
+  with `Invalid argument (os error 22)` on direct I/O; `execute_in_place` now
+  uses aligned read-modify-write through `read_aligned`/`write_target_edits`
+  for non-aligned edits and aligned writes for the rest.
+- The cache identity only covers the boot sector and the MFT bootstrap records,
+  not `$Bitmap`/`$Volume`/directory data. Mounting the volume (even briefly)
+  lets macOS/ntfs-3g write metadata, so delete the read cache and its `.index`
+  sidecar after any mounted window and re-scan unmounted before repairing.
 - Directory index `$I30` allocation extents are resolved through
   `$ATTRIBUTE_LIST`; gaps/non-zero flags are reported as
   `directory_index_unavailable` and block rebuilds.

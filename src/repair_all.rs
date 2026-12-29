@@ -2317,12 +2317,11 @@ fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
     }
     // Verify every planned edit against the target before writing anything, so
     // a stale plan (for example from a read cache over a modified volume) fails
-    // without leaving a partially applied repair.
-    verify_target_edits(&mut target.file, &plan.edits, file_len)?;
-    for edit in &plan.edits {
-        target.file.seek(SeekFrom::Start(edit.offset))?;
-        target.file.write_all(&edit.replacement)?;
-    }
+    // without leaving a partially applied repair. Raw devices reject sub-block
+    // reads and writes, so unaligned edits use aligned read-modify-write.
+    let block = volume.device_block().max(1);
+    verify_target_edits(&mut target.file, &plan.edits, file_len, block)?;
+    write_target_edits(&mut target.file, &plan.edits, block)?;
     #[cfg(target_os = "macos")]
     if target.claim.is_some() {
         crate::macos_disk::sync_device(&target.file)?;
@@ -2342,20 +2341,62 @@ fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
     Ok(())
 }
 
-fn verify_target_edits(file: &mut File, edits: &[SectorEdit], file_len: u64) -> Result<()> {
+fn aligned_bounds(offset: u64, len: usize, block: u64) -> (u64, usize) {
+    let start = offset / block * block;
+    let end = (offset + len as u64).div_ceil(block) * block;
+    (start, (end - start) as usize)
+}
+
+fn read_aligned(file: &mut File, offset: u64, len: usize, block: u64) -> Result<(u64, Vec<u8>)> {
+    let (start, total) = aligned_bounds(offset, len, block);
+    file.seek(SeekFrom::Start(start))
+        .with_context(|| format!("seek target for {offset:#x} during repair"))?;
+    let mut buffer = vec![0; total];
+    file.read_exact(&mut buffer)
+        .with_context(|| format!("read target at {offset:#x} during repair"))?;
+    Ok((start, buffer))
+}
+
+fn verify_target_edits(
+    file: &mut File,
+    edits: &[SectorEdit],
+    file_len: u64,
+    block: u64,
+) -> Result<()> {
     for edit in edits {
         ensure!(
             edit.offset + edit.replacement.len() as u64 <= file_len,
             "edit outside target"
         );
-        file.seek(SeekFrom::Start(edit.offset))?;
-        let mut current = vec![0; edit.original.len()];
-        file.read_exact(&mut current)?;
+        let (start, current) = read_aligned(file, edit.offset, edit.original.len(), block)?;
+        let offset = (edit.offset - start) as usize;
         ensure!(
-            current == edit.original,
+            current[offset..offset + edit.original.len()] == edit.original[..],
             "target changed at offset {:#x} during repair",
             edit.offset
         );
+    }
+    Ok(())
+}
+
+fn write_target_edits(file: &mut File, edits: &[SectorEdit], block: u64) -> Result<()> {
+    for edit in edits {
+        let len = edit.replacement.len();
+        let aligned = edit.offset.is_multiple_of(block) && (len as u64).is_multiple_of(block);
+        if aligned {
+            file.seek(SeekFrom::Start(edit.offset))
+                .with_context(|| format!("seek target for write at {:#x}", edit.offset))?;
+            file.write_all(&edit.replacement)
+                .with_context(|| format!("write target at {:#x} during repair", edit.offset))?;
+        } else {
+            let (start, mut buffer) = read_aligned(file, edit.offset, len, block)?;
+            let offset = (edit.offset - start) as usize;
+            buffer[offset..offset + len].copy_from_slice(&edit.replacement);
+            file.seek(SeekFrom::Start(start))
+                .with_context(|| format!("seek target for write at {start:#x}"))?;
+            file.write_all(&buffer)
+                .with_context(|| format!("write target at {start:#x} during repair"))?;
+        }
     }
     Ok(())
 }
@@ -2551,12 +2592,45 @@ mod tests {
             .write(true)
             .open(&image)
             .unwrap();
-        let error = verify_target_edits(&mut file, &plan.edits, 4096).unwrap_err();
+        let error = verify_target_edits(&mut file, &plan.edits, 4096, 1).unwrap_err();
         assert!(
             format!("{error:#}").contains("target changed at offset 0x64"),
             "{error:#}"
         );
         assert_eq!(std::fs::read(&image).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unaligned_edits_round_trip_through_aligned_sector_writes() {
+        let dir = std::env::temp_dir().join(format!("ntfs-exec-align-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let image = dir.join("image.bin");
+        let original: Vec<u8> = (0..4096u32).flat_map(|n| n.to_le_bytes()).map(|b| b ^ 0x5a).collect();
+        let original: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&image, &original).unwrap();
+        // A 624-byte edit at offset 30 is sub-sector on a 512-byte device block.
+        let edit_original = original[30..30 + 624].to_vec();
+        let edit_replacement: Vec<u8> = edit_original.iter().map(|b| b.wrapping_add(1)).collect();
+        let mut plan = Plan::default();
+        plan.add_edit(SectorEdit::new(
+            30,
+            edit_original.clone(),
+            edit_replacement.clone(),
+            "test",
+            "unaligned edit",
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&image)
+            .unwrap();
+        verify_target_edits(&mut file, &plan.edits, 4096, 512).unwrap();
+        write_target_edits(&mut file, &plan.edits, 512).unwrap();
+        let mut expected = original.clone();
+        expected[30..30 + 624].copy_from_slice(&edit_replacement);
+        assert_eq!(std::fs::read(&image).unwrap(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
