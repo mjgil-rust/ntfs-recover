@@ -109,6 +109,32 @@ struct BackupFile {
 
 const BACKUP_VERSION: u8 = 1;
 
+#[cfg(target_os = "macos")]
+type HeldClaim = crate::macos_disk::Claim;
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+struct HeldClaim;
+
+/// Exclusively claim an in-place target device before the potentially long
+/// scan/planning phase, so Disk Arbitration cannot auto-mount the volume
+/// mid-run (for example when the screen unlocks).
+#[cfg(target_os = "macos")]
+fn in_place_claim(source: &Path, opts: &Options) -> Result<Option<HeldClaim>> {
+    if !(opts.execute && opts.output.is_none()) {
+        return Ok(None);
+    }
+    let path = source_path(source)?;
+    if path.metadata()?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(crate::macos_disk::Claim::new(&path)?))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_place_claim(_source: &Path, _opts: &Options) -> Result<Option<HeldClaim>> {
+    Ok(None)
+}
+
 pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     if opts.no_backup && !opts.execute {
         bail!("--no-backup requires --execute");
@@ -129,6 +155,7 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
         bail!("unknown cross-link policy: {}", opts.cross_link_policy);
     }
 
+    let mut held_claim = in_place_claim(source, opts)?;
     let mut volume = Volume::open_cached(open_source(source)?, false, opts.cache.as_deref())?;
     if let Some(error) = volume.allocation_issue() {
         bail!("cannot repair without a valid MFT allocation bitmap: {error:#}");
@@ -153,7 +180,9 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
                 "in-place journal replay requires --no-backup --yes-no-backup (ntfsrecover writes are not sector-prebacked), or use --output for image mode"
             );
             drop(volume);
+            drop(held_claim.take());
             crate::journal_repair::replay_in_place(source)?;
+            held_claim = in_place_claim(source, opts)?;
             volume = Volume::open(open_source(source)?, false)?;
             (report, claims) = fsck::inspect(&mut volume)?;
         } else {
@@ -164,7 +193,7 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     let plan = build_plan(source, &mut volume, &report, &claims, opts)?;
     // Release the planning read cache before in-place edits update it.
     drop(volume);
-    finish_plan(source, &report, &plan, opts)
+    finish_plan(source, &report, &plan, opts, held_claim)
 }
 
 fn build_plan(
@@ -229,7 +258,13 @@ fn log_blocked(plan: &Plan) {
     }
 }
 
-fn finish_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> Result<bool> {
+fn finish_plan(
+    source: &Path,
+    report: &Report,
+    plan: &Plan,
+    opts: &Options,
+    held_claim: Option<HeldClaim>,
+) -> Result<bool> {
     if !opts.execute {
         print_plan(source, report, plan, opts)?;
         return Ok(plan.blocked.is_empty());
@@ -251,7 +286,7 @@ fn finish_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> R
         report_result(output, &after, plan, opts)?;
         return Ok(!after.has_findings());
     }
-    execute_in_place(source, plan, opts)?;
+    execute_in_place(source, plan, opts, held_claim)?;
     let after = fsck::check_with_cache(source, opts.cache.as_deref())?;
     report_result(source, &after, plan, opts)?;
     Ok(!after.has_findings())
@@ -2325,8 +2360,13 @@ fn execute_image_copy(source: &Path, output: &Path, plan: &Plan, opts: &Options)
     Ok(())
 }
 
-fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
-    let mut target = WriteTarget::open(source)?;
+fn execute_in_place(
+    source: &Path,
+    plan: &Plan,
+    opts: &Options,
+    held_claim: Option<HeldClaim>,
+) -> Result<()> {
+    let mut target = WriteTarget::open_with_claim(source, held_claim)?;
     let volume = Volume::open(target.file.try_clone()?, false)?;
     let file_len = volume.size();
     if let Some(backup) = &opts.backup {
@@ -2510,6 +2550,10 @@ struct WriteTarget {
 
 impl WriteTarget {
     fn open(source: &Path) -> Result<Self> {
+        Self::open_with_claim(source, None)
+    }
+
+    fn open_with_claim(source: &Path, held_claim: Option<HeldClaim>) -> Result<Self> {
         let path = source_path(source)?;
         let info = path.metadata()?;
         #[cfg(not(target_os = "macos"))]
@@ -2519,10 +2563,15 @@ impl WriteTarget {
         );
         #[cfg(target_os = "macos")]
         let claim = if !info.is_file() {
-            Some(crate::macos_disk::Claim::new(&path)?)
+            Some(match held_claim {
+                Some(claim) => claim,
+                None => crate::macos_disk::Claim::new(&path)?,
+            })
         } else {
             None
         };
+        #[cfg(not(target_os = "macos"))]
+        let _ = held_claim;
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
         #[cfg(unix)]
         {
