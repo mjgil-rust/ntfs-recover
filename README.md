@@ -405,6 +405,21 @@ all its declared bytes. An incomplete extraction returns a nonzero status.
 
 Notably absent: `ntfs` crate, `byteorder` (uses stdlib `from_le_bytes`), `nom`/`binrw` (manual parsing for better error recovery control).
 
+## Documentation
+
+- [`docs/DEBUGGING_GUIDE.md`](docs/DEBUGGING_GUIDE.md) — triage checklist,
+  finding/blocked reference, read cache format and troubleshooting, sudo/macOS
+  operations, test strategy, and code map.
+- [`docs/FULL_REPAIR_PLAN.md`](docs/FULL_REPAIR_PLAN.md) — repair command
+  model, write-safety architecture, and implementation slices.
+- [`docs/REMAINING_REPAIR_PLAN.md`](docs/REMAINING_REPAIR_PLAN.md) — open
+  findings and blocked repair classes on the 2 TB drive.
+- [`docs/NTFS_SPEC_ASSESSMENT.md`](docs/NTFS_SPEC_ASSESSMENT.md) — what a full
+  NTFS specification would require, scope tiers, effort estimates, and the
+  recommended repair-subset spec next step.
+- [`DEBUGGING.md`](DEBUGGING.md) — historical narrative of the first MFT
+  bootstrap repair.
+
 ## Testing
 
 ```bash
