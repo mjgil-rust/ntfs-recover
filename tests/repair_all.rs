@@ -352,3 +352,62 @@ fn repair_all_reports_pending_journal_replay_in_dry_run() {
     );
     assert_eq!(fs::read(&input).unwrap(), original);
 }
+
+#[test]
+fn repair_all_in_place_updates_the_read_cache_after_edits() {
+    let scratch = Scratch::new();
+    let input = scratch.join("cached.img");
+    let cache = scratch.join("reads.cache");
+    let backup = scratch.join("backup.json");
+    common::volume_check_image(&input, true, false, false);
+    // Corrupt $MFTMirr record 0 so mirror repair changes the source identity.
+    let mut disk = fs::read(&input).unwrap();
+    disk[5 * 4096 + 22] ^= 1;
+    fs::write(&input, &disk).unwrap();
+    let preflight = run(&[
+        "fsck",
+        "--check",
+        "--json",
+        "--cache",
+        path(&cache),
+        path(&input),
+    ]);
+    assert_eq!(preflight.status.code(), Some(2), "{}", text(&preflight));
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--allow-unverified-log",
+        "--execute",
+        "--backup",
+        path(&backup),
+        "--cache",
+        path(&cache),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let cached = run(&[
+        "fsck",
+        "--check",
+        "--json",
+        "--cache",
+        path(&cache),
+        path(&input),
+    ]);
+    assert!(cached.status.success(), "{}", text(&cached));
+
+    // A later change outside the cached identity is not observed from the cache.
+    let mut disk = fs::read(&input).unwrap();
+    common::put16(&mut disk, common::MFT + 8 * common::RECORD + 22, 0);
+    fs::write(&input, &disk).unwrap();
+    let stale = run(&[
+        "fsck",
+        "--check",
+        "--json",
+        "--cache",
+        path(&cache),
+        path(&input),
+    ]);
+    assert!(stale.status.success(), "{}", text(&stale));
+    let fresh = run(&["fsck", "--check", path(&input)]);
+    assert_eq!(fresh.status.code(), Some(2), "{}", text(&fresh));
+}

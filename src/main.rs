@@ -13,6 +13,7 @@ mod link_repair;
 mod macos_disk;
 #[allow(dead_code)]
 mod parser;
+mod read_cache;
 #[allow(dead_code)]
 mod rebuilder;
 #[allow(dead_code)]
@@ -60,6 +61,10 @@ struct Cli {
     /// Number of threads for scanning.
     #[arg(long, default_value_t = num_cpus(), global = true)]
     threads: usize,
+
+    /// Persistent read cache for repeated fsck/repair-all metadata passes.
+    #[arg(long, global = true)]
+    cache: Option<PathBuf>,
 
     /// Verbose output.
     #[arg(short, long, global = true)]
@@ -367,7 +372,7 @@ fn main() -> Result<()> {
             check: _,
             json,
         } => {
-            let report = fsck::check(&source)?;
+            let report = fsck::check_with_cache(&source, cli.cache.as_deref())?;
             report.print(json)?;
             if report.has_findings() {
                 std::process::exit(2);
@@ -455,6 +460,7 @@ fn main() -> Result<()> {
                     max_records,
                     max_edits,
                     json,
+                    cache: cli.cache.clone(),
                 },
             )?;
             if !clean {
@@ -487,7 +493,7 @@ fn main() -> Result<()> {
         }
 
         Commands::RestoreRepair { source, backup } => {
-            repair_all::restore_backup(&source, &backup)?;
+            repair_all::restore_backup(&source, &backup, cli.cache.as_deref())?;
         }
 
         Commands::Scan { device } => {

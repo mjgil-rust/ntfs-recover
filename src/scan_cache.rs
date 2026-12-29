@@ -13,7 +13,7 @@ use crate::types::{MftFragment, ScannedRecord};
 pub(crate) const MAGIC: &[u8; 8] = b"RNTFS005";
 const MAX_FRAME: u64 = 128 * 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SourceIdentity {
     pub bytes: u64,
     pub boot: Vec<u8>,

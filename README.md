@@ -123,6 +123,19 @@ rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
     --cross-link-policy quarantine-copy
 ```
 
+`fsck` and `repair-all` read the whole MFT and every directory index on each
+pass. Pass `--cache <file>` (a global flag) to record those reads in a local
+file and serve them from disk on the next pass. The cache is bound to the
+volume identity (size, boot sector and both MFT bootstrap records); repairing
+in place invalidates the edited ranges and refreshes that identity, and a cache
+recorded from a different volume state is refused. Remove the file to rebuild
+it.
+
+```sh
+sudo rust-ntfs-recover fsck --check /dev/rdiskNsM --cache reads.cache
+rust-ntfs-recover repair-all partition.img --cache reads.cache --json
+```
+
 `repair-all` plans and executes safe metadata phases in order:
 
 - `$MFTMirr` synchronization with primary MFT records

@@ -385,3 +385,63 @@ fn compares_real_journal_checkpoints_with_ntfsrecover() {
     }
     assert_eq!(fs::read(source).unwrap(), pending);
 }
+
+fn cached_check(path: &Path, cache: &Path, expected_status: i32) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(["fsck", "--check", "--json", "--cache"])
+        .arg(cache)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected_status),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn fsck_cache_serves_repeated_checks_without_rereading_the_source() {
+    let scratch = Scratch::new();
+    let source = scratch.join("clean.img");
+    let cache = scratch.join("reads.cache");
+    volume_check_image(&source, false, false, false);
+    let first = cached_check(&source, &cache, 0);
+    assert_eq!(first["findings"], serde_json::json!([]));
+    assert!(fs::metadata(&cache).unwrap().len() > 0);
+
+    // Change an MFT record fsck reads but that is not part of the source identity.
+    let mut disk = fs::read(&source).unwrap();
+    put16(&mut disk, MFT + 8 * RECORD + 22, 0);
+    fs::write(&source, &disk).unwrap();
+
+    let cached = cached_check(&source, &cache, 0);
+    assert_eq!(cached["findings"], serde_json::json!([]));
+    let fresh = check(&source, 2);
+    assert!(has(&fresh, "mft_record_marked_allocated"), "{fresh:#}");
+}
+
+#[test]
+fn fsck_cache_refuses_a_changed_source_volume() {
+    let scratch = Scratch::new();
+    let source = scratch.join("clean.img");
+    let cache = scratch.join("reads.cache");
+    volume_check_image(&source, false, false, false);
+    cached_check(&source, &cache, 0);
+
+    let mut disk = fs::read(&source).unwrap();
+    put64(&mut disk, 72, 0x1111222233334444);
+    fs::write(&source, &disk).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(["fsck", "--check", "--json", "--cache"])
+        .arg(&cache)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cache"), "{stderr}");
+}

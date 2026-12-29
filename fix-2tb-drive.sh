@@ -8,6 +8,7 @@ RAW="/dev/rdisk4s1"
 MOUNT_POINT="/Users/malcom/.mounty/2tb"
 REPO="/Users/malcom/git/ntfs-recover"
 BIN="$REPO/target/release/rust-ntfs-recover"
+CACHE="/Users/malcom/ntfs-repair-backups/read-cache-2tb.bin"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="/Users/malcom/ntfs-repair-backups/repair-all-$STAMP.log"
 STATUS="/tmp/repair-all-2tb.status"
@@ -57,9 +58,17 @@ echo "[repair-all] running full in-place repair on $RAW"
     --allow-unverified-log \
     --allow-partial \
     --cross-link-policy quarantine-copy \
-    --release-unclaimed
+    --release-unclaimed \
+    --cache "$CACHE"
 RC=$?
 echo "REPAIR_RC=$RC" >> "$STATUS"
+
+echo "[repair-all] verifying with fsck --check (cached)"
+"$BIN" fsck --check "$RAW" --cache "$CACHE" --json \
+    > "/Users/malcom/ntfs-repair-backups/fsck-2tb-$STAMP.json" \
+    2> "/Users/malcom/ntfs-repair-backups/fsck-2tb-$STAMP.err"
+FSCK_RC=$?
+echo "FSCK_RC=$FSCK_RC" >> "$STATUS"
 
 echo "[repair-all] remounting $DEV"
 if ! mount | grep -F " on $MOUNT_POINT " >/dev/null 2>&1; then

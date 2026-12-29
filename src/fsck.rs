@@ -104,7 +104,11 @@ struct Claim {
 }
 
 pub fn check(path: &Path) -> Result<Report> {
-    let mut volume = Volume::open(open_source(path)?, true)?;
+    check_with_cache(path, None)
+}
+
+pub fn check_with_cache(path: &Path, cache: Option<&Path>) -> Result<Report> {
+    let mut volume = Volume::open_cached(open_source(path)?, true, cache)?;
     Ok(inspect(&mut volume)?.0)
 }
 

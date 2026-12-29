@@ -31,6 +31,7 @@ pub struct Volume {
     allocation: Result<Vec<u8>>,
     mft_extents: Vec<(u64, u16)>,
     overlay: Vec<(u64, Vec<u8>)>,
+    cache: Option<crate::read_cache::ReadCache>,
 }
 
 #[derive(Clone, Default)]
@@ -351,10 +352,33 @@ impl Volume {
         Self::open_with_overlay(file, forward_only, Vec::new())
     }
 
+    /// Open a volume whose repeated reads are served from, and recorded in, a
+    /// persistent read cache bound to the source identity.
+    pub(crate) fn open_cached(
+        mut file: File,
+        forward_only: bool,
+        cache: Option<&Path>,
+    ) -> Result<Self> {
+        let cache = match cache {
+            Some(path) => Some(crate::read_cache::ReadCache::open(&mut file, path)?),
+            None => None,
+        };
+        Self::open_with(file, forward_only, Vec::new(), cache)
+    }
+
     pub(crate) fn open_with_overlay(
+        file: File,
+        forward_only: bool,
+        overlay: Vec<(u64, Vec<u8>)>,
+    ) -> Result<Self> {
+        Self::open_with(file, forward_only, overlay, None)
+    }
+
+    fn open_with(
         mut file: File,
         forward_only: bool,
         overlay: Vec<(u64, Vec<u8>)>,
+        cache: Option<crate::read_cache::ReadCache>,
     ) -> Result<Self> {
         let (bytes, device_block) = geometry(&file)?;
         let mut boot_bytes = vec![0; device_block.max(512) as usize];
@@ -394,6 +418,7 @@ impl Volume {
             allocation: Ok(Vec::new()),
             mft_extents: Vec::new(),
             overlay,
+            cache,
         };
         let mut bytes = vec![0; record_size];
         volume.read_at(start, &mut bytes)?;
@@ -955,7 +980,18 @@ impl Volume {
             .checked_add(bytes.len() as u64)
             .context("disk offset overflow")?;
         ensure!(end <= self.bytes, "disk read outside the partition");
-        read_source_at(&mut self.file, self.device_block, self.bytes, offset, bytes)?;
+        let cached = match self.cache.as_mut() {
+            Some(cache) if bytes.len() <= crate::read_cache::MAX_ENTRY_BYTES => {
+                cache.read(offset, bytes)?
+            }
+            _ => false,
+        };
+        if !cached {
+            read_source_at(&mut self.file, self.device_block, self.bytes, offset, bytes)?;
+            if let Some(cache) = self.cache.as_mut() {
+                cache.store(offset, bytes)?;
+            }
+        }
         for (start, replacement) in &self.overlay {
             let first = offset.max(*start);
             let last = end.min(start + replacement.len() as u64);

@@ -53,6 +53,7 @@ pub(crate) struct Options {
     pub max_records: Option<usize>,
     pub max_edits: Option<usize>,
     pub json: bool,
+    pub cache: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -128,7 +129,7 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
         bail!("unknown cross-link policy: {}", opts.cross_link_policy);
     }
 
-    let mut volume = Volume::open(open_source(source)?, false)?;
+    let mut volume = Volume::open_cached(open_source(source)?, false, opts.cache.as_deref())?;
     if let Some(error) = volume.allocation_issue() {
         bail!("cannot repair without a valid MFT allocation bitmap: {error:#}");
     }
@@ -161,6 +162,8 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     }
 
     let plan = build_plan(source, &mut volume, &report, &claims, opts)?;
+    // Release the planning read cache before in-place edits update it.
+    drop(volume);
     finish_plan(source, &report, &plan, opts)
 }
 
@@ -249,7 +252,7 @@ fn finish_plan(source: &Path, report: &Report, plan: &Plan, opts: &Options) -> R
         return Ok(!after.has_findings());
     }
     execute_in_place(source, plan, opts)?;
-    let after = fsck::check(source)?;
+    let after = fsck::check_with_cache(source, opts.cache.as_deref())?;
     report_result(source, &after, plan, opts)?;
     Ok(!after.has_findings())
 }
@@ -2336,6 +2339,13 @@ fn execute_in_place(source: &Path, plan: &Plan, opts: &Options) -> Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     target.file.sync_all()?;
+    if let Some(path) = &opts.cache {
+        let edits = plan
+            .edits
+            .iter()
+            .map(|edit| (edit.offset, edit.replacement.len() as u64));
+        crate::read_cache::update_after_edits(path, &mut target.file, edits)?;
+    }
     Ok(())
 }
 
@@ -2360,7 +2370,11 @@ fn save_backup(path: &Path, backup: &BackupFile) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn restore_backup(source: &Path, backup_path: &Path) -> Result<()> {
+pub(crate) fn restore_backup(
+    source: &Path,
+    backup_path: &Path,
+    cache: Option<&Path>,
+) -> Result<()> {
     let mut bytes = Vec::new();
     File::open(backup_path)
         .context("open repair backup")?
@@ -2400,6 +2414,13 @@ pub(crate) fn restore_backup(source: &Path, backup_path: &Path) -> Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     target.file.sync_all()?;
+    if let Some(path) = cache {
+        let edits = backup
+            .edits
+            .iter()
+            .map(|edit| (edit.offset, edit.original.len() as u64));
+        crate::read_cache::update_after_edits(path, &mut target.file, edits)?;
+    }
     Ok(())
 }
 
