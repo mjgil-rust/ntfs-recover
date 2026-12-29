@@ -475,3 +475,44 @@ fn repair_all_caches_parsed_directory_indexes() {
     );
 }
 
+
+#[test]
+fn repair_all_sets_empty_index_bitmap_from_root_children() {
+    let scratch = Scratch::new();
+    let input = scratch.join("empty-bitmap.img");
+    let fixed = scratch.join("empty-bitmap-fixed.img");
+    common::move_directory_index_to_extension(&input);
+    let mut disk = fs::read(&input).unwrap();
+    // Zero the resident $I30 bitmap (0xb0) in extension record 11.
+    let record = common::MFT + 11 * common::RECORD;
+    let mut pos = record + 56;
+    let mut patched = false;
+    while pos + 16 <= record + common::RECORD {
+        let kind = u32::from_le_bytes(disk[pos..pos + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(disk[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if kind == 0xffff_ffff || len < 16 {
+            break;
+        }
+        if kind == 0xb0 {
+            let content_off = u16::from_le_bytes(disk[pos + 20..pos + 22].try_into().unwrap()) as usize;
+            disk[pos + content_off] = 0;
+            patched = true;
+            break;
+        }
+        pos += len;
+    }
+    assert!(patched, "bitmap attribute found");
+    fs::write(&input, &disk).unwrap();
+    let broken = run(&["fsck", "--check", path(&input)]);
+    assert_eq!(broken.status.code(), Some(2), "{}", text(&broken));
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let clean = run(&["fsck", "--check", path(&fixed)]);
+    assert!(clean.status.success(), "{}", text(&clean));
+}

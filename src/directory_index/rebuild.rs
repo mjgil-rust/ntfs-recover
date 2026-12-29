@@ -7,10 +7,10 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    collect_file_name_keys, resolve_index_attributes, Link, ResolvedIndex, ATTR_ATTRIBUTE_LIST,
-    ATTR_DATA, ATTR_FILE_NAME,
+    collect_file_name_keys, resolve_index_attributes, Link, Node, ResolvedIndex,
+    ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME, INDEX_NAME,
 };
-use crate::check_volume::{protect_record, Volume, UPDATE_STRIDE};
+use crate::check_volume::{protect_record, Volume, ATTR_BITMAP, UPDATE_STRIDE};
 use crate::parser::attribute_list::parse_attribute_list_strict;
 use crate::parser::error::read_u32_le;
 use crate::repair_plan::{split_ranges, SectorEdit};
@@ -209,6 +209,9 @@ fn key_last_with_child(key: &Key) -> usize {
 /// Partition the ordered keys into `leaves` leaves, removing one separator key
 /// between adjacent leaves (owned by their parent node).
 fn partition_leaves(keys: &[Key], capacity: usize, leaves: usize) -> Option<Vec<Range<usize>>> {
+    if keys.is_empty() {
+        return (leaves == 1).then(|| vec![0..0]);
+    }
     if leaves == 0 || keys.len() < leaves * 2 - 1 {
         return None;
     }
@@ -316,19 +319,25 @@ fn build_levels(
     ensure!(sorted.len() == vcns.len(), "duplicate allocated index VCN");
     let total_blocks = sorted.len();
     ensure!(total_blocks >= 2, "multi-block tree needs two blocks");
-    for leaf_count in 2..=total_blocks {
-        let Some(leaf_ranges) = partition_leaves(keys, leaf_capacity, leaf_count) else {
-            continue;
-        };
-        if let Some(tree) = build_tree_for_leaves(
-            keys,
-            &sorted,
-            &leaf_ranges,
-            total_blocks,
-            internal_capacity,
-            root_capacity,
-        )? {
-            return Ok(tree);
+    for allow_unary in [false, true] {
+        for leaf_count in 1..=total_blocks {
+            if !allow_unary && leaf_count < 2 {
+                continue;
+            }
+            let Some(leaf_ranges) = partition_leaves(keys, leaf_capacity, leaf_count) else {
+                continue;
+            };
+            if let Some(tree) = build_tree_for_leaves(
+                keys,
+                &sorted,
+                &leaf_ranges,
+                total_blocks,
+                internal_capacity,
+                root_capacity,
+                allow_unary,
+            )? {
+                return Ok(tree);
+            }
         }
     }
     anyhow::bail!("index allocation is too small or too large for the rebuilt directory tree")
@@ -341,6 +350,7 @@ fn build_tree_for_leaves(
     total_blocks: usize,
     internal_capacity: usize,
     root_capacity: usize,
+    allow_unary: bool,
 ) -> Result<Option<BuiltTree>> {
     let leaf_count = leaf_ranges.len();
     let mut remaining_blocks = total_blocks - leaf_count;
@@ -380,9 +390,8 @@ fn build_tree_for_leaves(
                 }));
             }
         } else if remaining_blocks == 0 {
-            if root_capacity < NODE_HEADER + 8 {
-                return Ok(None);
-            }
+            // A root whose only entry is the terminal entry needs no separator
+            // capacity (root_capacity may be zero).
             let terminal = levels.last().unwrap()[0].vcn;
             return Ok(Some(BuiltTree {
                 levels,
@@ -390,8 +399,21 @@ fn build_tree_for_leaves(
                 root_terminal: terminal,
             }));
         }
-        let groups = group_level(&level_vcns, &boundaries, keys, internal_capacity);
-        if groups.len() >= level_vcns.len() || remaining_blocks < groups.len() {
+        let groups = if level_vcns.len() == 1 {
+            if !allow_unary {
+                return Ok(None);
+            }
+            // A single child can be wrapped in unary internal nodes to place
+            // surplus allocated blocks in the tree.
+            vec![0..1]
+        } else {
+            let groups = group_level(&level_vcns, &boundaries, keys, internal_capacity);
+            if groups.len() >= level_vcns.len() {
+                return Ok(None);
+            }
+            groups
+        };
+        if remaining_blocks < groups.len() {
             return Ok(None);
         }
         let mut parent_vcns = Vec::with_capacity(groups.len());
@@ -506,7 +528,22 @@ pub(crate) fn plan_rebuild_index(
                 );
                 vcns.push(offset / vcn_size);
             }
-            ensure!(!vcns.is_empty(), "index bitmap has no allocated blocks");
+            let mut bitmap_was_empty = false;
+            if vcns.is_empty() {
+                // A damaged $I30 bitmap sometimes has no bits set while the
+                // resident root still references the allocated leaf block(s).
+                let root_node = Node::parse(
+                    root_data.get(16..).context("truncated INDEX_ROOT")?,
+                )?;
+                ensure!(
+                    !root_node.children.is_empty(),
+                    "index bitmap has no allocated blocks"
+                );
+                vcns = root_node.children.clone();
+                vcns.sort_unstable();
+                vcns.dedup();
+                bitmap_was_empty = true;
+            }
             if vcns.len() == 1 {
                 let vcn = vcns[0];
                 let offset = vcn
@@ -520,14 +557,36 @@ pub(crate) fn plan_rebuild_index(
                     &replacement,
                     format!("rebuild index leaf VCN {vcn} for directory MFT {number}"),
                 )?);
-                edits.extend(root_child_edit(
-                    volume,
-                    &resolved,
-                    number,
-                    &keys,
-                    vcn,
-                    &None,
-                )?);
+                let root_node =
+                    Node::parse(root_data.get(16..).context("truncated INDEX_ROOT")?)?;
+                let root_matches =
+                    root_node.entries.is_empty() && root_node.children == vec![vcn];
+                if !root_matches {
+                    ensure!(
+                        !(bitmap_was_empty
+                            && resolved.bitmap_resident.map(|entry| entry.0)
+                                == Some(resolved.root_record)),
+                        "index bitmap is empty and shares the root record"
+                    );
+                    edits.extend(root_child_edit(
+                        volume,
+                        &resolved,
+                        number,
+                        &keys,
+                        vcn,
+                        &None,
+                    )?);
+                }
+                if bitmap_was_empty {
+                    edits.extend(bitmap_set_slot_edit(
+                        volume,
+                        &resolved,
+                        number,
+                        block_size,
+                        vcn,
+                        vcn_size,
+                    )?);
+                }
             } else {
                 let root_node_len = resolved
                     .root_data
@@ -578,6 +637,18 @@ pub(crate) fn plan_rebuild_index(
                     &built.root_separators,
                     built.root_terminal,
                 )?);
+                if bitmap_was_empty {
+                    for &vcn in &vcns {
+                        edits.extend(bitmap_set_slot_edit(
+                            volume,
+                            &resolved,
+                            number,
+                            block_size,
+                            vcn,
+                            vcn_size,
+                        )?);
+                    }
+                }
             }
         }
         _ => anyhow::bail!("directory index allocation and bitmap must both be present"),
@@ -602,6 +673,46 @@ fn block_edit(
         "directory-index",
         &description,
     ))
+}
+
+/// Set the `$I30` bitmap bit for one index slot (used when the bitmap was
+/// zero while the root still referenced the block).
+fn bitmap_set_slot_edit(
+    volume: &mut Volume,
+    resolved: &ResolvedIndex,
+    number: u64,
+    block_size: usize,
+    vcn: u64,
+    vcn_size: u64,
+) -> Result<Vec<SectorEdit>> {
+    let Some((owner, _, _, _)) = resolved.bitmap_resident else {
+        anyhow::bail!("nonresident $I30 bitmap has no allocated blocks");
+    };
+    let bitmap = resolved
+        .bitmap
+        .as_ref()
+        .context("index bitmap attribute missing")?;
+    let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
+    let slot = (offset / block_size as u64) as usize;
+    let mut updated = bitmap.clone();
+    ensure!(
+        slot / 8 < updated.len(),
+        "index bitmap is too short for slot {slot}"
+    );
+    updated[slot / 8] |= 1 << (slot % 8);
+    let edits = volume.plan_attr_bytes_edits(owner, ATTR_BITMAP, INDEX_NAME, &updated)?;
+    Ok(edits
+        .into_iter()
+        .map(|(offset, original, replacement)| {
+            SectorEdit::new(
+                offset,
+                original,
+                replacement,
+                "directory-index",
+                format!("set $I30 index bitmap slot {slot} for directory MFT {number}"),
+            )
+        })
+        .collect())
 }
 
 /// Rewrite the INDEX_ROOT node with one child leaf (single-block allocation).
@@ -809,6 +920,40 @@ mod tests {
         let built = build_levels(&keys, &[0, 1, 2], 4096, 4096).unwrap();
         let total: usize = built.levels.iter().map(|level| level.len()).sum();
         assert_eq!(total, 3, "every allocated block must be used");
+        let mut indices = tree_key_indices(&built, &keys);
+        indices.sort_unstable();
+        assert_eq!(indices, (0..keys.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn surplus_blocks_are_absorbed_by_unary_internal_nodes() {
+        let keys: Vec<Key> = (0..5).map(|i| key(&format!("name-{i:02}.txt"))).collect();
+        let built = build_levels(&keys, &[0, 1, 2], 4096, 0).unwrap();
+        let total: usize = built.levels.iter().map(|level| level.len()).sum();
+        assert_eq!(total, 3, "every allocated block must be used");
+        assert!(built.root_separators.is_empty());
+        let mut indices = tree_key_indices(&built, &keys);
+        indices.sort_unstable();
+        assert_eq!(indices, (0..keys.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn empty_directory_with_blocks_builds_a_unary_chain() {
+        let keys: Vec<Key> = Vec::new();
+        let built = build_levels(&keys, &[0, 1, 2], 4096, 0).unwrap();
+        let total: usize = built.levels.iter().map(|level| level.len()).sum();
+        assert_eq!(total, 3, "every allocated block must be used");
+        assert!(built.root_separators.is_empty());
+    }
+
+    #[test]
+    fn terminal_only_root_needs_no_separator_capacity() {
+        let keys: Vec<Key> = (0..60).map(|i| key(&format!("name-{i:02}.txt"))).collect();
+        let vcns: Vec<u64> = (0..4).collect();
+        let built = build_levels(&keys, &vcns, 4096, 0).unwrap();
+        let total: usize = built.levels.iter().map(|level| level.len()).sum();
+        assert_eq!(total, 4, "every allocated block must be used");
+        assert!(built.root_separators.is_empty());
         let mut indices = tree_key_indices(&built, &keys);
         indices.sort_unstable();
         assert_eq!(indices, (0..keys.len()).collect::<Vec<_>>());

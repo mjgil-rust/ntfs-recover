@@ -223,11 +223,13 @@ impl Stream {
             .as_ref()
             .context("expected nonresident stream")?;
         let cluster = u64::from(boot.cluster_size);
-        // Compressed (0x0001), encrypted (0x4000) and sparse (0x8000) streams
-        // are not supported in metadata run lists.
-        const UNSUPPORTED_FLAGS: u16 = 0x8001 | 0x4000;
+        // Continuation extents from journal-only recovery can carry arbitrary
+        // stale flag bits (observed 0x49: sparse/0x40/0x08 bits) with zero
+        // sizes while their run lists stay fully physical and valid; the run
+        // validation below still rejects sparse/out-of-range runs. Base
+        // extents and ordinary streams must have flags == 0.
         let flags_ok = if allow_flag_bits && desc.start_vcn > 0 {
-            attr.header.flags & UNSUPPORTED_FLAGS == 0
+            true
         } else {
             attr.header.flags == 0
         };
@@ -1228,4 +1230,108 @@ fn macos_geometry(file: &File) -> Result<(u64, u64)> {
         .checked_mul(u64::from(size))
         .context("device size overflow")?;
     Ok((bytes, u64::from(size)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::attributes::{AttributeHeader, NonResidentData};
+
+    fn boot() -> BootSector {
+        BootSector {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 8,
+            cluster_size: 4096,
+            total_sectors: 64 * 8,
+            mft_start_cluster: 1,
+            mft_mirror_start_cluster: 5,
+            mft_record_size: 1024,
+            index_record_size: 4096,
+            volume_serial: 0x0123_4567_89ab_cdef,
+        }
+    }
+
+    fn record_with_runs(run_bytes: &[u8]) -> Record {
+        let header = crate::parser::mft_record::MftRecordHeader {
+            usa_offset: 48,
+            usa_size: 3,
+            lsn: 0,
+            sequence_number: 1,
+            hard_link_count: 1,
+            first_attribute_offset: 48,
+            flags: 1,
+            real_size: 1024,
+            allocated_size: 1024,
+            base_record_reference: 0,
+            next_attribute_id: 1,
+            mft_record_number: 0,
+        };
+        let mut bytes = vec![0u8; 1024];
+        bytes[48 + 64..48 + 64 + run_bytes.len()].copy_from_slice(run_bytes);
+        Record {
+            bytes,
+            header,
+            attrs: Vec::new(),
+        }
+    }
+
+    fn extent(
+        flags: u16,
+        start_vcn: u64,
+        end_vcn: u64,
+        sizes: (u64, u64, u64),
+    ) -> Attribute {
+        Attribute {
+            header: AttributeHeader {
+                record_offset: 48,
+                attr_type: 0xa0,
+                length: 72,
+                non_resident: true,
+                name_length: 0,
+                name_offset: 0,
+                flags,
+                attribute_id: 1,
+            },
+            resident: None,
+            non_resident: Some(NonResidentData {
+                start_vcn,
+                end_vcn,
+                data_runs_offset: 64,
+                compression_unit: 0,
+                allocated_size: sizes.0,
+                real_size: sizes.1,
+                initialized_size: sizes.2,
+            }),
+        }
+    }
+
+    #[test]
+    fn continuation_metadata_extent_accepts_stale_flag_bits() {
+        let boot = boot();
+        let base = record_with_runs(&[0x11, 1, 10, 0]);
+        let base_attr = extent(0, 0, 0, (4096, 368, 368));
+        let cont = record_with_runs(&[0x11, 1, 20, 0]);
+        let cont_attr = extent(0x49, 1, 1, (0, 0, 0));
+        let mut stream = Stream::default();
+        stream.append(&base, &base_attr, &boot).unwrap();
+        stream
+            .append_metadata_extent(&cont, &cont_attr, &boot)
+            .unwrap();
+        stream.complete().unwrap();
+        assert_eq!(stream.len(), 368);
+        assert_eq!(stream.mapped, 8192);
+    }
+
+    #[test]
+    fn base_extent_still_rejects_flag_bits() {
+        let boot = boot();
+        let base = record_with_runs(&[0x11, 1, 10, 0]);
+        let base_attr = extent(0x49, 0, 0, (4096, 4096, 4096));
+        let mut stream = Stream::default();
+        let error = stream.append(&base, &base_attr, &boot).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported stream flags"),
+            "{error:#}"
+        );
+    }
 }
