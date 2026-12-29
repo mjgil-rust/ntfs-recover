@@ -34,14 +34,25 @@ impl Key {
     }
 }
 
-/// One block of a rebuilt `$I30` tree: a set of leaf keys, or the separator
-/// keys and child VCNs of an internal node.
+/// One block of a rebuilt `$I30` tree: a set of leaf keys, or an internal
+/// node holding real separator keys between its child subtrees.
+///
+/// NTFS stores every key exactly once in the tree: a parent entry carries the
+/// key that separates two adjacent children and points at the child to its
+/// left; the terminal entry points at the right-most child. Separator keys are
+/// therefore removed from the leaf ranges, never duplicated from a leaf.
 struct TreeNode {
     vcn: u64,
     leaf: Option<Vec<Key>>,
     internal: Option<(Vec<(usize, u64)>, u64)>,
     /// Index into the sorted key list of this node's largest key.
     last_key: Option<usize>,
+}
+
+struct BuiltTree {
+    levels: Vec<Vec<TreeNode>>,
+    root_separators: Vec<(usize, u64)>,
+    root_terminal: u64,
 }
 
 pub(crate) fn rebuild_copy(source: &Path, number: u64, output: &Path) -> Result<()> {
@@ -71,7 +82,10 @@ pub(crate) fn rebuild_copy(source: &Path, number: u64, output: &Path) -> Result<
     let (after, verified_claims) = fsck::inspect(&mut Volume::open(copy, false)?)?;
     ensure!(
         !after.has_findings() && verified_claims == claims,
-        "rebuilt directory failed the volume consistency check"
+        "rebuilt directory failed the volume consistency check: findings {:?}, claims {} vs {}",
+        after.finding_counts,
+        verified_claims.len(),
+        claims.len()
     );
     image_repair::publish(&temporary, output)?;
     println!(
@@ -192,274 +206,221 @@ fn key_last_with_child(key: &Key) -> usize {
     key.entry_bytes() + 8
 }
 
-/// Greedy packing of ordered key ranges into blocks of `capacity` bytes.
-fn pack_leaves(keys: &[Key], capacity: usize) -> Result<Vec<Range<usize>>> {
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    let mut used = 0usize;
-    for (index, key) in keys.iter().enumerate() {
-        let size = key.entry_bytes();
-        ensure!(
-            size <= capacity,
-            "live directory name does not fit in one index block"
-        );
-        if index > start && used + size > capacity {
-            ranges.push(start..index);
-            start = index;
-            used = 0;
-        }
-        used += size;
+/// Partition the ordered keys into `leaves` leaves, removing one separator key
+/// between adjacent leaves (owned by their parent node).
+fn partition_leaves(keys: &[Key], capacity: usize, leaves: usize) -> Option<Vec<Range<usize>>> {
+    if leaves == 0 || keys.len() < leaves * 2 - 1 {
+        return None;
     }
-    if start < keys.len() {
-        ranges.push(start..keys.len());
-    }
-    Ok(ranges)
-}
-
-fn pack_children(children: &[(Option<usize>, u64)], keys: &[Key], capacity: usize) -> Result<Vec<Vec<(Option<usize>, u64)>>> {
-    // A child entry duplicates its largest key in the parent; the last child
-    // of a node is represented only by the terminal entry.
-    let mut groups: Vec<Vec<(Option<usize>, u64)>> = Vec::new();
-    let mut current: Vec<(Option<usize>, u64)> = Vec::new();
-    let mut used = 0usize;
-    for (key_index, vcn) in children {
-        let size = match key_index {
-            Some(index) => {
-                let key = &keys[*index];
-                key_last_with_child(key)
+    let mut ranges = Vec::with_capacity(leaves);
+    let mut pos = 0usize;
+    for index in 0..leaves {
+        let remaining = leaves - 1 - index;
+        // Keys still needed after this leaf: one boundary plus at least one key
+        // for every remaining leaf.
+        let limit = keys.len().saturating_sub(2 * remaining);
+        let mut end = pos;
+        let mut used = 0usize;
+        while end < limit {
+            let size = keys[end].entry_bytes();
+            if used + size > capacity {
+                break;
             }
-            None => NODE_HEADER + 8,
-        };
-        if !current.is_empty() && used + size > capacity {
-            groups.push(std::mem::take(&mut current));
-            used = 0;
+            used += size;
+            end += 1;
         }
-        current.push((*key_index, *vcn));
-        used += size;
+        if end == pos {
+            return None;
+        }
+        ranges.push(pos..end);
+        if remaining == 0 {
+            if end != keys.len() {
+                return None;
+            }
+        } else {
+            // keys[end] becomes the separator owned by the parent.
+            pos = end + 1;
+        }
     }
-    if !current.is_empty() {
-        groups.push(current);
-    }
-    Ok(groups)
+    Some(ranges)
 }
 
-/// Build a tree from the allocated blocks, deepest level first.
+fn boundaries_fit(keys: &[Key], boundaries: &[usize], capacity: usize) -> bool {
+    boundaries
+        .iter()
+        .try_fold(0usize, |used, &index| {
+            used.checked_add(key_last_with_child(&keys[index]))
+        })
+        .is_some_and(|used| used <= capacity)
+}
+
+/// Greedily group adjacent nodes into one parent while the parent's separator
+/// entries fit `internal_capacity`. A trailing single-child group shares a
+/// child with its sibling when that group fits the moved separator.
+fn group_level(
+    nodes: &[u64],
+    boundaries: &[usize],
+    keys: &[Key],
+    internal_capacity: usize,
+) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    while start < nodes.len() {
+        let mut end = start + 1;
+        let mut used = 0usize;
+        while end < nodes.len() {
+            let size = key_last_with_child(&keys[boundaries[end - 1]]);
+            if used + size > internal_capacity {
+                break;
+            }
+            used += size;
+            end += 1;
+        }
+        groups.push(start..end);
+        start = end;
+    }
+    if groups.len() >= 2 {
+        let last = groups.len() - 1;
+        if groups[last].len() == 1 && groups[last - 1].len() >= 3 {
+            let moved = groups[last - 1].end - 1;
+            if key_last_with_child(&keys[boundaries[moved]]) <= internal_capacity {
+                groups[last - 1].end = moved;
+                groups[last].start = moved;
+            }
+        }
+    }
+    groups
+}
+
+/// Build a valid `$I30` tree from the allocated blocks, using every block and
+/// every key exactly once.
 ///
-/// NTFS keeps every level sorted by separator key, so leaf VCNs must ascend
-/// with the key range they cover. The rebuilding starts from the minimum
-/// number of leaves needed for the live names and grows the tree (by splitting
-/// leaves or adding a level) until every allocated block is used, assigning
-/// the lowest free VCNs to the deepest level and the higher VCNs to the
-/// internal nodes above it.
-fn build_levels(keys: &[Key], vcns: &[u64], block_size: usize) -> Result<Vec<Vec<TreeNode>>> {
-    let capacity = node_entry_capacity(block_size)?;
+/// Leaves hold contiguous key runs; each boundary key between adjacent leaves
+/// is owned by the lowest internal node whose children include both leaves.
+/// The rebuilding tries each leaf count until the number of internal blocks
+/// matches the allocated block count and the resident root holds the top-level
+/// separators.
+fn build_levels(
+    keys: &[Key],
+    vcns: &[u64],
+    block_size: usize,
+    root_capacity: usize,
+) -> Result<BuiltTree> {
+    let leaf_capacity = node_entry_capacity(block_size)?;
+    let internal_capacity = leaf_capacity
+        .checked_sub(8)
+        .context("directory index block has no room for internal entries")?;
     let mut sorted = vcns.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    ensure!(
-        sorted.len() == vcns.len(),
-        "duplicate allocated index VCN"
-    );
-    let base = pack_leaves(keys, capacity)?;
-    // Try successively larger leaf counts until the tree fits the blocks.
-    let mut ranges: Option<Vec<Range<usize>>> = None;
-    for leaf_count in base.len()..=sorted.len() {
-        let candidate = split_ranges_to(keys, &base, leaf_count, capacity)?;
-        if candidate.len() != leaf_count {
+    ensure!(sorted.len() == vcns.len(), "duplicate allocated index VCN");
+    let total_blocks = sorted.len();
+    ensure!(total_blocks >= 2, "multi-block tree needs two blocks");
+    for leaf_count in 2..=total_blocks {
+        let Some(leaf_ranges) = partition_leaves(keys, leaf_capacity, leaf_count) else {
             continue;
-        }
-        if tree_blocks_needed(&candidate, keys, capacity)? <= sorted.len() {
-            ranges = Some(candidate);
-            break;
-        }
-    }
-    let ranges = ranges.context("index allocation is too small for the rebuilt directory tree")?;
-    // Every block must be reachable: grow the leaf count to use leftovers too.
-    let mut grown = ranges;
-    while grown.len() < sorted.len() {
-        let before = tree_blocks_needed(&grown, keys, capacity)?;
-        if before == sorted.len() {
-            break;
-        }
-        match grow_once(&grown, keys, capacity)? {
-            Some(next) => {
-                if tree_blocks_needed(&next, keys, capacity)? > sorted.len() {
-                    break;
-                }
-                grown = next;
-            }
-            None => break,
+        };
+        if let Some(tree) = build_tree_for_leaves(
+            keys,
+            &sorted,
+            &leaf_ranges,
+            total_blocks,
+            internal_capacity,
+            root_capacity,
+        )? {
+            return Ok(tree);
         }
     }
-    let needed = tree_blocks_needed(&grown, keys, capacity)?;
-    ensure!(
-        needed == sorted.len(),
-        "index allocation has more blocks than a rebuilt tree can use"
-    );
-    let leaf_ranges = grown;
-    let mut remaining = sorted;
-    let mut levels: Vec<Vec<TreeNode>> = Vec::new();
-    let leaf_vcns: Vec<u64> = remaining
-        .drain(..leaf_ranges.len())
+    anyhow::bail!("index allocation is too small or too large for the rebuilt directory tree")
+}
+
+fn build_tree_for_leaves(
+    keys: &[Key],
+    sorted: &[u64],
+    leaf_ranges: &[Range<usize>],
+    total_blocks: usize,
+    internal_capacity: usize,
+    root_capacity: usize,
+) -> Result<Option<BuiltTree>> {
+    let leaf_count = leaf_ranges.len();
+    let mut remaining_blocks = total_blocks - leaf_count;
+    let mut boundaries: Vec<usize> = leaf_ranges
+        .iter()
+        .take(leaf_count - 1)
+        .map(|range| range.end)
         .collect();
-    let mut level = Vec::new();
+    let mut level_vcns: Vec<u64> = sorted[..leaf_count].to_vec();
+    let mut levels: Vec<Vec<TreeNode>> = Vec::new();
+    let mut leaf_nodes = Vec::with_capacity(leaf_count);
     for (index, range) in leaf_ranges.iter().enumerate() {
-        level.push(TreeNode {
-            vcn: leaf_vcns[index],
+        leaf_nodes.push(TreeNode {
+            vcn: level_vcns[index],
             leaf: Some(keys[range.clone()].to_vec()),
             internal: None,
-            last_key: if range.end > range.start {
-                Some(range.end - 1)
-            } else {
-                None
-            },
+            last_key: range.end.checked_sub(1),
         });
     }
-    levels.push(level);
+    levels.push(leaf_nodes);
+    let mut next_vcn = leaf_count;
     loop {
-        if levels.last().unwrap().len() <= 1 {
-            break;
+        if level_vcns.len() > 1 {
+            if remaining_blocks == 0 {
+                if !boundaries_fit(keys, &boundaries, root_capacity) {
+                    return Ok(None);
+                }
+                let top = levels.last().unwrap();
+                let separators: Vec<(usize, u64)> = (0..top.len() - 1)
+                    .map(|index| (boundaries[index], top[index].vcn))
+                    .collect();
+                let terminal = top.last().unwrap().vcn;
+                return Ok(Some(BuiltTree {
+                    levels,
+                    root_separators: separators,
+                    root_terminal: terminal,
+                }));
+            }
+        } else if remaining_blocks == 0 {
+            if root_capacity < NODE_HEADER + 8 {
+                return Ok(None);
+            }
+            let terminal = levels.last().unwrap()[0].vcn;
+            return Ok(Some(BuiltTree {
+                levels,
+                root_separators: Vec::new(),
+                root_terminal: terminal,
+            }));
         }
-        let top = levels.last().unwrap();
-        let children: Vec<(Option<usize>, u64)> = top
-            .iter()
-            .map(|node| (node.last_key, node.vcn))
-            .collect();
-        let groups = pack_children(&children, keys, capacity)?;
-        ensure!(
-            remaining.len() >= groups.len(),
-            "index allocation has too few blocks for the directory tree"
-        );
-        ensure!(
-            groups.len() < top.len() || level_is_internal(top),
-            "internal node cannot be split further"
-        );
-        let mut parent_level = Vec::new();
-        for group in groups {
-            let vcn = remaining.remove(0);
-            let last_key = group.last().and_then(|(key, _)| *key);
-            // The last child of a node is represented by the terminal entry.
-            let separators: Vec<(usize, u64)> = group[..group.len().saturating_sub(1)]
-                .iter()
-                .filter_map(|(key, vcn)| key.map(|index| (index, *vcn)))
+        let groups = group_level(&level_vcns, &boundaries, keys, internal_capacity);
+        if groups.len() >= level_vcns.len() || remaining_blocks < groups.len() {
+            return Ok(None);
+        }
+        let mut parent_vcns = Vec::with_capacity(groups.len());
+        let mut parent_nodes = Vec::with_capacity(groups.len());
+        let mut parent_boundaries = Vec::new();
+        for (group_index, group) in groups.iter().enumerate() {
+            let vcn = sorted[next_vcn];
+            next_vcn += 1;
+            parent_vcns.push(vcn);
+            let separators: Vec<(usize, u64)> = (group.start..group.end - 1)
+                .map(|index| (boundaries[index], level_vcns[index]))
                 .collect();
-            let terminal = group.last().map(|(_, vcn)| *vcn).unwrap_or(0);
-            parent_level.push(TreeNode {
+            let terminal = level_vcns[group.end - 1];
+            let last_key = levels.last().unwrap()[group.end - 1].last_key;
+            parent_nodes.push(TreeNode {
                 vcn,
                 leaf: None,
                 internal: Some((separators, terminal)),
                 last_key,
             });
+            if group_index + 1 < groups.len() {
+                parent_boundaries.push(boundaries[group.end - 1]);
+            }
         }
-        levels.push(parent_level);
-        if remaining.is_empty() {
-            break;
-        }
+        remaining_blocks -= groups.len();
+        levels.push(parent_nodes);
+        level_vcns = parent_vcns;
+        boundaries = parent_boundaries;
     }
-    ensure!(
-        remaining.is_empty(),
-        "index allocation has more blocks than a rebuilt tree can use"
-    );
-    Ok(levels)
-}
-
-fn level_is_internal(level: &[TreeNode]) -> bool {
-    level.iter().all(|node| node.leaf.is_none())
-}
-
-/// Split leaves until `count` leaves remain (at most).
-fn split_ranges_to(
-    keys: &[Key],
-    base: &[Range<usize>],
-    count: usize,
-    capacity: usize,
-) -> Result<Vec<Range<usize>>> {
-    let mut ranges = base.to_vec();
-    while ranges.len() < count {
-        let Some(next) = grow_once(&ranges, keys, capacity)? else {
-            break;
-        };
-        ranges = next;
-    }
-    Ok(ranges)
-}
-
-/// Split the widest leaf in half; returns `None` when all leaves hold one key.
-fn grow_once(
-    ranges: &[Range<usize>],
-    keys: &[Key],
-    capacity: usize,
-) -> Result<Option<Vec<Range<usize>>>> {
-    let Some(index) = ranges
-        .iter()
-        .enumerate()
-        .filter(|(_, range)| range.end - range.start > 1)
-        .max_by_key(|(_, range)| range.end - range.start)
-        .map(|(index, _)| index)
-    else {
-        return Ok(None);
-    };
-    let range = ranges[index].clone();
-    // Split at the largest key boundary so the left half stays within capacity.
-    let mut used = 0usize;
-    let mut cut = range.start + 1;
-    for index in range.clone() {
-        let size = keys[index].entry_bytes();
-        if used + size > capacity && index > range.start {
-            cut = index;
-            break;
-        }
-        used += size;
-        cut = index + 1;
-    }
-    if cut >= range.end {
-        cut = range.start + (range.end - range.start) / 2;
-    }
-    if cut <= range.start || cut >= range.end {
-        return Ok(None);
-    }
-    let mut next = ranges.to_vec();
-    let split = Range {
-        start: cut,
-        end: ranges[index].end,
-    };
-    next[index] = Range {
-        start: ranges[index].start,
-        end: cut,
-    };
-    next.insert(index + 1, split);
-    Ok(Some(next))
-}
-
-/// Number of index blocks a tree with these leaves needs (leaves + internal).
-fn tree_blocks_needed(
-    leaves: &[Range<usize>],
-    keys: &[Key],
-    capacity: usize,
-) -> Result<usize> {
-    let mut count = leaves.len();
-    let mut children: Vec<(Option<usize>, u64)> = leaves
-        .iter()
-        .enumerate()
-        .map(|(index, range)| {
-            let last = if range.end > range.start {
-                Some(range.end - 1)
-            } else {
-                None
-            };
-            (last, index as u64)
-        })
-        .collect();
-    while children.len() > 1 {
-        let groups = pack_children(&children, keys, capacity)?;
-        count += groups.len();
-        let mut next = Vec::with_capacity(groups.len());
-        for (index, group) in groups.iter().enumerate() {
-            next.push((group.last().and_then(|(key, _)| *key), index as u64));
-        }
-        children = next;
-    }
-    Ok(count)
 }
 
 /// Plan the directory-index rebuild edits for one live directory without writing.
@@ -568,9 +529,18 @@ pub(crate) fn plan_rebuild_index(
                     &None,
                 )?);
             } else {
-                let levels = build_levels(&keys, &vcns, block_size)?;
-                let mut top_group: Vec<(Option<usize>, u64)> = Vec::new();
-                for level in &levels {
+                let root_node_len = resolved
+                    .root_data
+                    .len()
+                    .checked_sub(NODE_HEADER)
+                    .context("short INDEX_ROOT")?;
+                let root_first = read_u32_le(&resolved.root_data, 16)? as usize;
+                let root_capacity = root_node_len
+                    .checked_sub(root_first)
+                    .and_then(|remaining| remaining.checked_sub(NODE_HEADER + 8))
+                    .context("INDEX_ROOT node has no room for separator entries")?;
+                let built = build_levels(&keys, &vcns, block_size, root_capacity)?;
+                for level in &built.levels {
                     for node in level {
                         let offset = node
                             .vcn
@@ -599,36 +569,20 @@ pub(crate) fn plan_rebuild_index(
                             ),
                         )?);
                     }
-                    if std::ptr::eq(level, levels.last().unwrap()) {
-                        top_group = level
-                            .iter()
-                            .map(|node| (node.last_key, node.vcn))
-                            .collect();
-                    }
                 }
-                let (separators, terminal) = root_children(&top_group);
                 edits.extend(root_entries_edit(
                     volume,
                     &resolved,
                     number,
                     &keys,
-                    &separators,
-                    terminal,
+                    &built.root_separators,
+                    built.root_terminal,
                 )?);
             }
         }
         _ => anyhow::bail!("directory index allocation and bitmap must both be present"),
     }
     Ok(edits)
-}
-
-fn root_children(top: &[(Option<usize>, u64)]) -> (Vec<(usize, u64)>, u64) {
-    let terminal = top.last().map(|(_, vcn)| *vcn).unwrap_or(0);
-    let separators: Vec<(usize, u64)> = top[..top.len().saturating_sub(1)]
-        .iter()
-        .filter_map(|(key, vcn)| key.map(|index| (index, *vcn)))
-        .collect();
-    (separators, terminal)
 }
 
 fn block_edit(
@@ -826,19 +780,46 @@ mod tests {
         }
     }
 
+    fn tree_key_indices(built: &BuiltTree, keys: &[Key]) -> Vec<usize> {
+        let mut indices = Vec::new();
+        for level in &built.levels {
+            for node in level {
+                if let Some(leaf) = &node.leaf {
+                    for key in leaf {
+                        indices.push(
+                            keys.iter()
+                                .position(|candidate| {
+                                    candidate.raw == key.raw
+                                        && candidate.link.reference == key.link.reference
+                                })
+                                .expect("leaf key belongs to the source key list"),
+                        );
+                    }
+                } else if let Some((separators, _)) = &node.internal {
+                    indices.extend(separators.iter().map(|(index, _)| *index));
+                }
+            }
+        }
+        indices
+    }
+
     #[test]
     fn single_leaf_tree_uses_all_blocks() {
         let keys: Vec<Key> = (0..30).map(|i| key(&format!("name-{i:02}.txt"))).collect();
-        let levels = build_levels(&keys, &[0, 1, 2], 4096).unwrap();
-        let total: usize = levels.iter().map(|level| level.len()).sum();
+        let built = build_levels(&keys, &[0, 1, 2], 4096, 4096).unwrap();
+        let total: usize = built.levels.iter().map(|level| level.len()).sum();
         assert_eq!(total, 3, "every allocated block must be used");
+        let mut indices = tree_key_indices(&built, &keys);
+        indices.sort_unstable();
+        assert_eq!(indices, (0..keys.len()).collect::<Vec<_>>());
     }
 
     #[test]
     fn multi_level_tree_uses_every_block_and_key_in_order() {
         let keys: Vec<Key> = (0..500).map(|i| key(&format!("name-{i:03}.txt"))).collect();
         let vcns: Vec<u64> = (0..16).collect();
-        let levels = build_levels(&keys, &vcns, 4096).unwrap();
+        let built = build_levels(&keys, &vcns, 4096, 4096).unwrap();
+        let levels = &built.levels;
         assert_eq!(levels.len(), 2, "expected a leaf and one internal level");
         let total: usize = levels.iter().map(|level| level.len()).sum();
         assert_eq!(total, vcns.len(), "every allocated block must be used");
@@ -850,17 +831,20 @@ mod tests {
             .collect();
         assigned.sort_unstable();
         assert_eq!(assigned, vcns);
+        // Every key appears exactly once across all levels, in sorted order.
+        let mut indices = tree_key_indices(&built, &keys);
+        indices.sort_unstable();
+        assert_eq!(indices, (0..keys.len()).collect::<Vec<_>>());
         let mut previous: Option<&Vec<u16>> = None;
         for leaf in &levels[0] {
-            let keys = leaf.leaf.as_ref().expect("bottom level holds leaves");
-            assert!(!keys.is_empty());
-            for key in keys {
+            let leaf_keys = leaf.leaf.as_ref().expect("bottom level holds leaves");
+            assert!(!leaf_keys.is_empty());
+            for key in leaf_keys {
                 if let Some(previous) = &previous {
                     assert!(previous.as_slice() < key.folded.as_slice(), "keys must stay sorted");
                 }
                 previous = Some(&key.folded);
             }
         }
-        assert_eq!(previous, Some(&keys.last().unwrap().folded));
     }
 }
