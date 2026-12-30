@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::allocation_repair;
-use crate::check_volume::{open_source, protect_record, source_path, Stream, Volume};
+use crate::check_volume::{
+    grow_attribute_in_record, open_source, protect_record, source_path, Stream, Volume,
+};
 use crate::directory_index;
 use crate::fsck::{self, Report};
 use crate::fsck_log::LogState;
@@ -1958,27 +1960,21 @@ fn plan_cross_links(
             let encoded = encode_data_runs(&new_runs);
             let mut capacity = extent.attr_len - usize::from(desc.data_runs_offset);
             if encoded.len() > capacity {
-                // Grow the run list into free tail space when this is the last
-                // attribute in the MFT record.
-                let is_last = record
-                    .attrs
-                    .iter()
-                    .all(|other| other.header.record_offset <= extent.attr_offset);
-                if is_last {
-                    let attr_end = extent.attr_offset + extent.attr_len;
-                    let free = decoded.len().saturating_sub(attr_end + 4);
-                    let extra = (free / 8) * 8;
-                    let candidate = extent.attr_len + extra;
-                    if extra >= 8 && candidate - usize::from(desc.data_runs_offset) >= encoded.len() {
-                        let new_len = candidate;
-                        let attr_end = extent.attr_offset + extent.attr_len;
-                        decoded[extent.attr_offset + 4..extent.attr_offset + 8]
-                            .copy_from_slice(&(new_len as u32).to_le_bytes());
-                        decoded[attr_end + extra..attr_end + extra + 4]
-                            .copy_from_slice(&u32::MAX.to_le_bytes());
-                        let used_size = attr_end + extra + 4;
-                        decoded[0x18..0x1C].copy_from_slice(&(used_size as u32).to_le_bytes());
-                        capacity = new_len - usize::from(desc.data_runs_offset);
+                // Grow the attribute into the record's free tail, shifting any
+                // following attributes right.
+                let needed_len =
+                    (usize::from(desc.data_runs_offset) + encoded.len()).next_multiple_of(8);
+                if needed_len > extent.attr_len {
+                    let delta = needed_len - extent.attr_len;
+                    if grow_attribute_in_record(
+                        &mut decoded,
+                        extent.attr_offset,
+                        delta,
+                        false,
+                    )
+                    .is_ok()
+                    {
+                        capacity = needed_len - usize::from(desc.data_runs_offset);
                     }
                 }
             }

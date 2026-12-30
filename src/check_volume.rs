@@ -165,6 +165,57 @@ pub fn strict_fixups(bytes: &mut [u8], minimum: usize, limit: usize) -> Result<(
     Ok(())
 }
 
+/// Grow an attribute in place inside an MFT record buffer by `delta` bytes,
+/// shifting its following attributes and the end marker toward the record tail.
+/// `resident_content` also advances the resident content length field.
+pub(crate) fn grow_attribute_in_record(
+    bytes: &mut [u8],
+    attr_offset: usize,
+    delta: usize,
+    resident_content: bool,
+) -> Result<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    ensure!(
+        delta.is_multiple_of(8),
+        "attribute growth must be 8-byte aligned"
+    );
+    ensure!(bytes.len() >= 48, "short MFT record");
+    let used = u32::from_le_bytes(bytes[0x18..0x1C].try_into().unwrap()) as usize;
+    ensure!(
+        used <= bytes.len() && used + delta <= bytes.len(),
+        "no room in MFT record to grow attribute"
+    );
+    ensure!(
+        attr_offset + 8 <= used,
+        "attribute offset outside record used size"
+    );
+    let attr_len = u32::from_le_bytes(bytes[attr_offset + 4..attr_offset + 8].try_into().unwrap())
+        as usize;
+    let attr_end = attr_offset
+        .checked_add(attr_len)
+        .context("attribute offset overflow")?;
+    ensure!(attr_end <= used, "attribute exceeds record used size");
+    bytes.copy_within(attr_end..used, attr_end + delta);
+    bytes[attr_end..attr_end + delta].fill(0);
+    bytes[attr_offset + 4..attr_offset + 8]
+        .copy_from_slice(&((attr_len + delta) as u32).to_le_bytes());
+    if resident_content {
+        ensure!(
+            attr_offset + 20 <= used,
+            "resident attribute header outside record"
+        );
+        let content_len =
+            u32::from_le_bytes(bytes[attr_offset + 16..attr_offset + 20].try_into().unwrap())
+                as usize;
+        bytes[attr_offset + 16..attr_offset + 20]
+            .copy_from_slice(&((content_len + delta) as u32).to_le_bytes());
+    }
+    bytes[0x18..0x1C].copy_from_slice(&((used + delta) as u32).to_le_bytes());
+    Ok(())
+}
+
 /// Restore the update sequence trailers after editing a validated record.
 pub fn protect_record(bytes: &mut [u8]) -> Result<()> {
     let sector = UPDATE_STRIDE;

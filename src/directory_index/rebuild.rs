@@ -10,7 +10,9 @@ use super::{
     collect_file_name_keys, resolve_index_attributes, Link, Node, ResolvedIndex,
     ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME, INDEX_NAME,
 };
-use crate::check_volume::{protect_record, Volume, ATTR_BITMAP, UPDATE_STRIDE};
+use crate::check_volume::{
+    grow_attribute_in_record, protect_record, Volume, ATTR_BITMAP, UPDATE_STRIDE,
+};
 use crate::parser::attribute_list::parse_attribute_list_strict;
 use crate::parser::error::read_u32_le;
 use crate::repair_plan::{split_ranges, SectorEdit};
@@ -475,10 +477,19 @@ pub(crate) fn plan_rebuild_index(
             .all(|key| key.link.reference >> 48 != 0 && !key.folded.contains(&0)),
         "invalid FILE_NAME directory key"
     );
-    keys.sort_unstable_by(|a, b| a.folded.cmp(&b.folded));
+    keys.sort_unstable_by(|a, b| {
+        a.folded
+            .cmp(&b.folded)
+            .then_with(|| a.link.name_utf16().cmp(b.link.name_utf16()))
+            .then_with(|| a.link.target().cmp(&b.link.target()))
+    });
     ensure!(
-        keys.windows(2).all(|pair| pair[0].folded != pair[1].folded),
-        "directory contains names with ambiguous NTFS collation"
+        keys.windows(2).all(|pair| {
+            !(pair[0].folded == pair[1].folded
+                && pair[0].link.name_utf16() == pair[1].link.name_utf16()
+                && pair[0].link.target() == pair[1].link.target())
+        }),
+        "duplicate directory index key"
     );
 
     let mut edits = Vec::new();
@@ -532,124 +543,80 @@ pub(crate) fn plan_rebuild_index(
             if vcns.is_empty() {
                 // A damaged $I30 bitmap sometimes has no bits set while the
                 // resident root still references the allocated leaf block(s).
-                let root_node = Node::parse(
-                    root_data.get(16..).context("truncated INDEX_ROOT")?,
-                )?;
+                let root_node =
+                    Node::parse(root_data.get(16..).context("truncated INDEX_ROOT")?)?;
                 ensure!(
                     !root_node.children.is_empty(),
                     "index bitmap has no allocated blocks"
                 );
                 vcns = root_node.children.clone();
-                vcns.sort_unstable();
-                vcns.dedup();
                 bitmap_was_empty = true;
             }
-            if vcns.len() == 1 {
-                let vcn = vcns[0];
-                let offset = vcn
-                    .checked_mul(vcn_size)
+            vcns.sort_unstable();
+            vcns.dedup();
+            let original_vcns = vcns.clone();
+            // Blocks already mapped by the INDEX_ALLOCATION stream may be used
+            // by adding them to the $I30 bitmap (e.g. a second leaf that was
+            // preallocated but never marked, or extra blocks to absorb keys).
+            let stream_blocks = (stream.len() as usize) / block_size;
+            let mut available: Vec<u64> = Vec::new();
+            for slot in 0..stream_blocks {
+                let offset = (slot as u64)
+                    .checked_mul(block_size as u64)
                     .context("index VCN overflow")?;
-                let replacement = index_block(block_size, vcn, &keys, None)?;
-                edits.extend(block_edit(
-                    volume,
-                    stream,
-                    offset,
-                    &replacement,
-                    format!("rebuild index leaf VCN {vcn} for directory MFT {number}"),
-                )?);
-                let root_node =
-                    Node::parse(root_data.get(16..).context("truncated INDEX_ROOT")?)?;
-                let root_matches =
-                    root_node.entries.is_empty() && root_node.children == vec![vcn];
-                if !root_matches {
-                    ensure!(
-                        !(bitmap_was_empty
-                            && resolved.bitmap_resident.map(|entry| entry.0)
-                                == Some(resolved.root_record)),
-                        "index bitmap is empty and shares the root record"
-                    );
-                    edits.extend(root_child_edit(
-                        volume,
-                        &resolved,
-                        number,
-                        &keys,
-                        vcn,
-                        &None,
-                    )?);
+                if offset.is_multiple_of(vcn_size) {
+                    available.push(offset / vcn_size);
                 }
-                if bitmap_was_empty {
-                    edits.extend(bitmap_set_slot_edit(
-                        volume,
-                        &resolved,
-                        number,
-                        block_size,
-                        vcn,
-                        vcn_size,
-                    )?);
-                }
-            } else {
-                let root_node_len = resolved
-                    .root_data
-                    .len()
-                    .checked_sub(NODE_HEADER)
-                    .context("short INDEX_ROOT")?;
-                let root_first = read_u32_le(&resolved.root_data, 16)? as usize;
-                let root_capacity = root_node_len
-                    .checked_sub(root_first)
-                    .and_then(|remaining| remaining.checked_sub(NODE_HEADER + 8))
-                    .context("INDEX_ROOT node has no room for separator entries")?;
-                let built = build_levels(&keys, &vcns, block_size, root_capacity)?;
-                for level in &built.levels {
-                    for node in level {
-                        let offset = node
-                            .vcn
-                            .checked_mul(vcn_size)
-                            .context("index VCN overflow")?;
-                        let replacement = if let Some(leaf) = &node.leaf {
-                            index_block(block_size, node.vcn, leaf, None)?
-                        } else if let Some((separators, terminal)) = &node.internal {
-                            index_block(
-                                block_size,
-                                node.vcn,
-                                &keys,
-                                Some((separators.as_slice(), *terminal)),
-                            )?
-                        } else {
-                            anyhow::bail!("empty index tree node")
-                        };
-                        edits.extend(block_edit(
-                            volume,
-                            stream,
-                            offset,
-                            &replacement,
-                            format!(
-                                "rebuild index block VCN {} for directory MFT {number}",
-                                node.vcn
-                            ),
-                        )?);
-                    }
-                }
-                edits.extend(root_entries_edit(
+            }
+            available.sort_unstable();
+            available.dedup();
+            let mut active = vcns.clone();
+            let mut tree_edits = loop {
+                match plan_index_tree(
                     volume,
                     &resolved,
                     number,
                     &keys,
-                    &built.root_separators,
-                    built.root_terminal,
-                )?);
-                if bitmap_was_empty {
-                    for &vcn in &vcns {
-                        edits.extend(bitmap_set_slot_edit(
-                            volume,
-                            &resolved,
-                            number,
-                            block_size,
-                            vcn,
-                            vcn_size,
-                        )?);
+                    stream,
+                    &active,
+                    block_size,
+                    vcn_size,
+                ) {
+                    Ok(tree_edits) => break tree_edits,
+                    Err(error) => {
+                        let Some(next) =
+                            available.iter().copied().find(|vcn| !active.contains(vcn))
+                        else {
+                            return Err(error).with_context(|| {
+                                format!("rebuilding directory index for MFT {number}")
+                            });
+                        };
+                        active.push(next);
+                        active.sort_unstable();
+                    }
+                }
+            };
+            let mut slots_to_set: Vec<u64> = Vec::new();
+            if bitmap_was_empty {
+                slots_to_set.extend_from_slice(&active);
+            } else {
+                for vcn in &active {
+                    if !original_vcns.contains(vcn) {
+                        slots_to_set.push(*vcn);
                     }
                 }
             }
+            for vcn in slots_to_set {
+                tree_edits.extend(bitmap_set_slot_edit(
+                    volume,
+                    &resolved,
+                    number,
+                    block_size,
+                    vcn,
+                    vcn_size,
+                )?);
+            }
+            edits.extend(merge_edits(tree_edits)?);
         }
         _ => anyhow::bail!("directory index allocation and bitmap must both be present"),
     }
@@ -728,7 +695,8 @@ fn root_child_edit(
     root_entries_edit(volume, resolved, number, keys, &separators, vcn)
 }
 
-/// Rewrite the INDEX_ROOT node with explicit child pointers.
+/// Rewrite the INDEX_ROOT node with explicit child pointers, growing the
+/// resident attribute into record slack when the new separators need more room.
 fn root_entries_edit(
     volume: &mut Volume,
     resolved: &ResolvedIndex,
@@ -740,13 +708,39 @@ fn root_entries_edit(
     let root_data = &resolved.root_data;
     let node = &root_data[NODE_HEADER..];
     let first = read_u32_le(root_data, 16)? as usize;
-    let mut block = node.to_vec();
+    let mut entries_bytes = 0usize;
+    for &(index, _vcn) in separators {
+        let key = keys
+            .get(index)
+            .context("bridging separator index out of range")?;
+        entries_bytes = entries_bytes
+            .checked_add(key_last_with_child(key))
+            .context("INDEX_ROOT size overflow")?;
+    }
+    let required_node_len = first
+        .checked_add(entries_bytes)
+        .and_then(|value| value.checked_add(NODE_HEADER + 8))
+        .context("INDEX_ROOT size overflow")?;
+    let node_len = node.len().max(required_node_len);
+    let mut block = vec![0u8; node_len];
     encode_children(&mut block, first, keys, separators, terminal)?;
+    let new_root_len = NODE_HEADER + node_len;
+    let delta = new_root_len.saturating_sub(root_data.len());
     let root_record = resolved.root_record;
     let mut target = volume.file_record(root_record)?;
-    let start = resolved.root_attr_offset + resolved.root_content_offset + NODE_HEADER;
-    let end = start + node.len();
-    target.bytes[start..end].copy_from_slice(&block);
+    if delta > 0 {
+        grow_attribute_in_record(
+            &mut target.bytes,
+            resolved.root_attr_offset,
+            delta,
+            true,
+        )
+        .context("growing INDEX_ROOT for separator entries")?;
+    }
+    let start = resolved.root_attr_offset + resolved.root_content_offset;
+    target.bytes[start..start + NODE_HEADER]
+        .copy_from_slice(&root_data[..NODE_HEADER]);
+    target.bytes[start + NODE_HEADER..start + new_root_len].copy_from_slice(&block);
     protect_record(&mut target.bytes)?;
     let original_record = volume.raw_record(root_record)?;
     let ranges = volume.record_ranges(root_record)?;
@@ -758,6 +752,134 @@ fn root_entries_edit(
         "directory-index",
         &description,
     ))
+}
+
+/// Merge overlapping edits that share the same range and original bytes,
+/// combining disjoint byte changes (for example a root rewrite and a bitmap
+/// bit set in the same MFT record).
+fn merge_edits(edits: Vec<SectorEdit>) -> Result<Vec<SectorEdit>> {
+    let mut merged: Vec<SectorEdit> = Vec::new();
+    for edit in edits {
+        if let Some(existing) = merged.iter_mut().find(|candidate| {
+            candidate.offset == edit.offset
+                && candidate.original == edit.original
+                && candidate.replacement.len() == edit.replacement.len()
+        }) {
+            for index in 0..existing.replacement.len() {
+                if edit.replacement[index] != edit.original[index] {
+                    if existing.replacement[index] != edit.original[index]
+                        && existing.replacement[index] != edit.replacement[index]
+                    {
+                        anyhow::bail!(
+                            "conflicting directory index edits at offset {:#x}",
+                            existing.offset + index as u64
+                        );
+                    }
+                    existing.replacement[index] = edit.replacement[index];
+                }
+            }
+        } else {
+            merged.push(edit);
+        }
+    }
+    Ok(merged)
+}
+
+fn root_capacity_with_growth(volume: &mut Volume, resolved: &ResolvedIndex) -> Result<usize> {
+    let root_node_len = resolved
+        .root_data
+        .len()
+        .checked_sub(NODE_HEADER)
+        .context("short INDEX_ROOT")?;
+    let root_first = read_u32_le(&resolved.root_data, 16)? as usize;
+    let current = root_node_len
+        .saturating_sub(root_first)
+        .saturating_sub(NODE_HEADER + 8);
+    let record = volume.file_record(resolved.root_record)?;
+    let used = u32::from_le_bytes(record.bytes[0x18..0x1C].try_into().unwrap()) as usize;
+    if used > record.bytes.len() {
+        return Ok(current);
+    }
+    Ok(current + (record.bytes.len() - used))
+}
+
+fn plan_index_tree(
+    volume: &mut Volume,
+    resolved: &ResolvedIndex,
+    number: u64,
+    keys: &[Key],
+    stream: &crate::check_volume::Stream,
+    vcns: &[u64],
+    block_size: usize,
+    vcn_size: u64,
+) -> Result<Vec<SectorEdit>> {
+    let root_data = &resolved.root_data;
+    let mut edits = Vec::new();
+    if vcns.len() == 1 {
+        let vcn = vcns[0];
+        let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
+        let replacement = index_block(block_size, vcn, keys, None)?;
+        edits.extend(block_edit(
+            volume,
+            stream,
+            offset,
+            &replacement,
+            format!("rebuild index leaf VCN {vcn} for directory MFT {number}"),
+        )?);
+        let root_node = Node::parse(root_data.get(16..).context("truncated INDEX_ROOT")?)?;
+        if !(root_node.entries.is_empty() && root_node.children == vec![vcn]) {
+            edits.extend(root_child_edit(
+                volume,
+                resolved,
+                number,
+                keys,
+                vcn,
+                &None,
+            )?);
+        }
+        return Ok(edits);
+    }
+    let root_capacity = root_capacity_with_growth(volume, resolved)?;
+    let built = build_levels(keys, vcns, block_size, root_capacity)?;
+    for level in &built.levels {
+        for node in level {
+            let offset = node
+                .vcn
+                .checked_mul(vcn_size)
+                .context("index VCN overflow")?;
+            let replacement = if let Some(leaf) = &node.leaf {
+                index_block(block_size, node.vcn, leaf, None)?
+            } else if let Some((separators, terminal)) = &node.internal {
+                index_block(
+                    block_size,
+                    node.vcn,
+                    keys,
+                    Some((separators.as_slice(), *terminal)),
+                )?
+            } else {
+                anyhow::bail!("empty index tree node")
+            };
+            edits.extend(block_edit(
+                volume,
+                stream,
+                offset,
+                &replacement,
+                format!(
+                    "rebuild index block VCN {} for directory MFT {number}",
+                    node.vcn
+                ),
+            )?);
+        }
+    }
+    edits.extend(root_entries_edit(
+        volume,
+        resolved,
+        number,
+        keys,
+        &built.root_separators,
+        built.root_terminal,
+    )?);
+    Ok(edits)
 }
 
 fn index_block(
