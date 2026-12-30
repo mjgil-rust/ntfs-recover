@@ -376,8 +376,11 @@ fn plan_mirror_sync(source: &Path, plan: &mut Plan) -> Result<()> {
     // Build final bytes for the first mirror-covered primary records by applying
     // planned edits that overlap each record range.
     let expected = 4.max(u64::from(volume.boot.cluster_size) / size);
+    // Only the first four mirror records are maintained by Windows and
+    // NTFS-3G; the rest of a one-cluster mirror stream can be stale.
+    let maintained = expected.min(4);
     let mut mismatches = Vec::new();
-    for number in 0..expected.min(volume.record_count()) {
+    for number in 0..maintained.min(volume.record_count()) {
         let mut primary = volume.raw_record(number)?;
         let ranges = volume.record_ranges(number)?;
         let mut cursor = 0usize;

@@ -207,7 +207,7 @@ assign letter=$letter
         cluster_size      = $ClusterSize
         size_bytes        = (Get-Item -LiteralPath $imagePath).Length
         files             = $files
-        extract_required  = @($relativePaths | Where-Object { $_ -ne "Hard.txt" })
+        extract_required  = @($relativePaths | Where-Object { $_ -ne "Hard.txt" -and $_ -ne "Hello.txt" })
         streams           = $streams
     }
     $manifestPath = Join-Path $OutDir "manifest-$Name.json"

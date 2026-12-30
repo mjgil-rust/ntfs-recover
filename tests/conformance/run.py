@@ -226,6 +226,7 @@ class Runner:
 
     def oracle_windows(self, image: Path, manifest: dict, expect_clean: bool, work: Path):
         script = CONFORMANCE_DIR / "windows_oracle.ps1"
+        work.mkdir(parents=True, exist_ok=True)
         manifest_path = work / "oracle-manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         out_path = work / "oracle-result.json"

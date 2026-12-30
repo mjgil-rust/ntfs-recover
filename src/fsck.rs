@@ -439,8 +439,13 @@ pub(crate) fn mirror_mismatches(volume: &mut Volume) -> Result<Vec<u64>> {
                 .context("$MFTMirr offset overflow")?,
         "$MFTMirr mapping does not match boot sector"
     );
+    // Windows and NTFS-3G only maintain and compare the first four mirror
+    // records; when the cluster is larger than 4 records the remainder of the
+    // one-cluster $MFTMirr stream is format-time data that Windows leaves
+    // stale after later user-record allocations.
+    let maintained = expected.min(4);
     let mut mismatches = Vec::new();
-    for number in 0..expected {
+    for number in 0..maintained {
         let mut mirror = vec![0; size as usize];
         volume.read_stream(&stream, number * size, &mut mirror)?;
         let mut primary = volume.raw_record(number)?;
