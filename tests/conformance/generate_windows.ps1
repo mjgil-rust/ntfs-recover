@@ -88,7 +88,13 @@ function New-PatternBytes {
 
 function Hash-File {
     param([string]$Path)
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { $digest = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+        return ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+    }
+    finally { $sha.Dispose() }
 }
 
 try {

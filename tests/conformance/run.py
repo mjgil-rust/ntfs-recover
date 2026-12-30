@@ -230,23 +230,23 @@ class Runner:
         manifest_path = work / "oracle-manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         out_path = work / "oracle-result.json"
-        result = run_command(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script),
-                "-Image",
-                str(image),
-                "-Manifest",
-                str(manifest_path),
-                "-OutJson",
-                str(out_path),
-            ],
-            timeout=900,
-        )
+        command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Image",
+            str(image),
+            "-Manifest",
+            str(manifest_path),
+            "-OutJson",
+            str(out_path),
+        ]
+        if expect_clean:
+            command.append("-ExpectClean")
+        result = run_command(command, timeout=900)
         if not out_path.exists():
             return False, f"oracle produced no result rc={result['returncode']}: {result['stderr'][-600:]}"
         evidence = json.loads(out_path.read_text(encoding="utf-8"))

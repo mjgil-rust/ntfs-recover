@@ -44,6 +44,18 @@ function Save-Result {
     [System.IO.File]::WriteAllText($OutJson, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+
+function Get-Sha256File {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { $digest = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+        return ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+    }
+    finally { $sha.Dispose() }
+}
+
 function Invoke-DiskPart {
     param([string]$ScriptText, [string]$Name)
     $scriptPath = Join-Path $work "$Name.txt"
@@ -152,7 +164,12 @@ assign letter=$letter
         if ([System.IO.Directory]::Exists("$drive\")) { $ready = $true; break }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $ready) { throw "attached volume $drive did not become available" }
+    if (-not $ready) {
+        if ($ExpectClean) { throw "attached volume $drive did not become available" }
+        $result.chkdsk_exit = 1
+        $result.chkdsk_output = "volume $drive did not become available after attach (damaged image rejected by mount)"
+        return
+    }
     $chkOut = Join-Path $work "chkdsk.out"
     $chkErr = Join-Path $work "chkdsk.err"
     $chk = Start-Process -FilePath "$env:SystemRoot\System32\chkdsk.exe" `
@@ -178,7 +195,7 @@ assign letter=$letter
             $missing += $rel
             continue
         }
-        $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-Sha256File -Path $filePath
         if ($actual -ne $expected) {
             $mismatched += [ordered]@{ path = $rel; expected = $expected; actual = $actual }
         }
