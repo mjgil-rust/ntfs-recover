@@ -524,3 +524,123 @@ fn reports_mismatched_backup_boot_sector_without_writing() {
     assert!(has(&report, "backup_boot_sector_mismatch"), "{report:#}");
     assert_eq!(fs::read(&source).unwrap(), original);
 }
+
+#[test]
+fn accepts_a_matching_backup_boot_sector_without_findings() {
+    let scratch = Scratch::new();
+    let source = scratch.join("matching-backup.img");
+    volume_check_image(&source, false, false, false);
+    let report = check(&source, 0);
+    assert!(!has(&report, "backup_boot_sector_mismatch"), "{report:#}");
+}
+
+#[test]
+fn reports_unavailable_backup_boot_sector_without_writing() {
+    let scratch = Scratch::new();
+    let source = scratch.join("missing-backup.img");
+    let mut disk = volume_check_image(&source, false, false, false);
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    let volume_bytes = total * sector;
+    // The primary boot sector still fits in the volume, but the backup sector
+    // at the last volume offset is outside the source file.
+    disk.truncate(volume_bytes);
+    fs::write(&source, &disk).unwrap();
+    let report = check(&source, 2);
+    assert!(has(&report, "backup_boot_sector_mismatch"), "{report:#}");
+    assert_eq!(fs::read(&source).unwrap(), disk);
+}
+
+#[test]
+fn reports_unordered_attributes_on_non_directory_records() {
+    let scratch = Scratch::new();
+    let source = scratch.join("unordered-attrs-record8.img");
+    volume_check_image(&source, false, false, false);
+    common::swap_first_two_attributes(&source, 8);
+    let original = fs::read(&source).unwrap();
+    let report = check(&source, 2);
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["kind"] == "unordered_mft_attributes"
+                && finding["record"] == 8),
+        "{report:#}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn reports_malformed_attribute_list_as_unavailable_directory_index() {
+    let scratch = Scratch::new();
+    let source = scratch.join("bad-attribute-list.img");
+    volume_check_image(&source, false, false, false);
+    common::move_directory_index_to_extension(&source);
+
+    let mut disk = fs::read(&source).unwrap();
+    let record = MFT + 5 * RECORD;
+    let mut pos = usize::from(u16::from_le_bytes([disk[record + 20], disk[record + 21]]));
+    loop {
+        let kind = u32::from_le_bytes(disk[record + pos..record + pos + 4].try_into().unwrap());
+        if kind == 0x20 {
+            break;
+        }
+        let length = u32::from_le_bytes(disk[record + pos + 4..record + pos + 8].try_into().unwrap());
+        assert!(length > 0);
+        pos += length as usize;
+    }
+    let content_offset = usize::from(u16::from_le_bytes([
+        disk[record + pos + 20],
+        disk[record + pos + 21],
+    ]));
+    let list = record + pos + content_offset;
+    // Unaligned entry length 27: accepted by the lenient parser, rejected by
+    // the strict attribute-list parser used for directory metadata.
+    put16(&mut disk, list + 4, 27);
+    fs::write(&source, &disk).unwrap();
+    let original = fs::read(&source).unwrap();
+    let report = check(&source, 2);
+    assert!(
+        has(&report, "directory_index_unavailable"),
+        "{report:#}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn accepts_repeated_attribute_types_in_non_decreasing_order() {
+    let scratch = Scratch::new();
+    let source = scratch.join("hardlink-attrs.img");
+    common::image_with_hard_link(&source, true);
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(["fsck", "--check", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        !has(&report, "unordered_mft_attributes"),
+        "two FILE_NAME attributes with the same type must not be unordered: {report:#}"
+    );
+}
+
+#[test]
+fn corrupt_upcase_table_falls_back_without_ignoring_invalid_input() {
+    let scratch = Scratch::new();
+    let source = scratch.join("bad-upcase.img");
+    common::clean_volume_with_upcase(&source);
+    let clean = check(&source, 0);
+    assert_eq!(clean["findings"], serde_json::json!([]));
+
+    let mut disk = fs::read(&source).unwrap();
+    // Corrupt the $UpCase entry for 'a' (0x61): the table is no longer a valid
+    // Windows ASCII upcase mapping, so the checker must fall back to ASCII
+    // folding instead of using the broken table.
+    let table = 16 * 4096;
+    put16(&mut disk, table + 0x61 * 2, 0);
+    fs::write(&source, &disk).unwrap();
+    let report = check(&source, 0);
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert_eq!(fs::read(&source).unwrap(), disk);
+}

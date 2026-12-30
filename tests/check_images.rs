@@ -754,7 +754,14 @@ fn checks_large_cluster_encodings_across_sectors() {
     let input = scratch.join("large-cluster.img");
     let payload = scratch.join("payload.txt");
     fs::write(&payload, b"large clusters\n").unwrap();
-    for (sector, cluster) in [("512", "131072"), ("1024", "2097152"), ("4096", "2097152")] {
+    for (sector, cluster) in [
+        ("512", "131072"),
+        ("1024", "131072"),
+        ("2048", "131072"),
+        ("4096", "131072"),
+        ("1024", "2097152"),
+        ("4096", "2097152"),
+    ] {
         fs::File::create(&input)
             .unwrap()
             .set_len(128 * 1024 * 1024)
