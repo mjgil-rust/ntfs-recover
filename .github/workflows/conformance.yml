@@ -152,6 +152,38 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  restriction-validation:
+    name: Windows restriction validation
+    needs: [fixtures-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-windows-fixtures
+          path: fixtures
+      - name: Validate restricted inputs against Windows
+        run: |
+          python tests/conformance/restrictions.py `
+            --fixtures fixtures `
+            --binary target/release/rust-ntfs-recover.exe `
+            --base windows-s512-c4k `
+            --oracle-script tests/conformance/windows_oracle.ps1 `
+            --report restrictions-windows.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: restriction-report-windows
+          path: restrictions-windows.json
+          if-no-files-found: warn
+          retention-days: 14
+
   conformance-macos:
     name: conformance (macOS portability)
     needs: [fixtures-linux, fixtures-windows]
