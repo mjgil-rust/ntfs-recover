@@ -1,0 +1,207 @@
+name: NTFS conformance
+
+on:
+  push:
+    branches:
+      - main
+      - "conformance/**"
+      - windows-conformance-suite
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ntfs-conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-tests:
+    name: cargo tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit and integration tests
+        run: cargo test --release --locked
+      - name: Linux ignored NTFS-3G image suites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ntfs-3g curl unzip
+          cargo test --release --locked --test check_images -- --ignored
+          ./tests/check_journal_sample.sh
+
+  fixtures-linux:
+    name: fixtures (Linux mkntfs matrix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NTFS tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ntfs-3g python3
+      - name: Generate mkntfs fixtures
+        run: python3 tests/conformance/generate_linux.py --out fixtures
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conformance-linux-fixtures
+          path: fixtures
+          retention-days: 7
+
+  fixtures-windows:
+    name: fixtures (Windows-native NTFS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Windows NTFS partition fixtures
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\conformance\generate_windows.ps1 -OutDir fixtures -Name windows-s512-c4k -SizeMB 64 -ClusterSize 4096
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\conformance\generate_windows.ps1 -OutDir fixtures -Name windows-s512-c64k -SizeMB 64 -ClusterSize 65536
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conformance-windows-fixtures
+          path: fixtures
+          retention-days: 7
+
+  conformance-linux:
+    name: conformance (Linux ntfs-3g oracle)
+    needs: [fixtures-linux, fixtures-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install NTFS tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ntfs-3g python3
+      - name: Build release binary
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-linux-fixtures
+          path: fixtures
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-windows-fixtures
+          path: fixtures
+      - name: Run conformance with Linux oracle
+        run: |
+          python3 tests/conformance/run.py \
+            --binary target/release/rust-ntfs-recover \
+            --fixtures fixtures \
+            --oracle linux \
+            --report conformance-linux.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-report-linux
+          path: conformance-linux.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  conformance-windows:
+    name: conformance (Windows chkdsk oracle)
+    needs: [fixtures-linux, fixtures-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-linux-fixtures
+          path: fixtures
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-windows-fixtures
+          path: fixtures
+      - name: Run conformance with Windows chkdsk oracle
+        run: |
+          python tests/conformance/run.py `
+            --binary target/release/rust-ntfs-recover.exe `
+            --fixtures fixtures `
+            --oracle windows `
+            --report conformance-windows.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-report-windows
+          path: conformance-windows.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  conformance-macos:
+    name: conformance (macOS portability)
+    needs: [fixtures-linux, fixtures-windows]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-linux-fixtures
+          path: fixtures
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-windows-fixtures
+          path: fixtures
+      - name: Run conformance (no external oracle on macOS)
+        run: |
+          python3 tests/conformance/run.py \
+            --binary target/release/rust-ntfs-recover \
+            --fixtures fixtures \
+            --oracle none \
+            --report conformance-macos.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-report-macos
+          path: conformance-macos.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  conformance-summary:
+    name: conformance scoreboard
+    if: always()
+    needs: [cargo-tests, conformance-linux, conformance-windows, conformance-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: conformance-report-*
+          path: reports
+          merge-multiple: true
+      - name: Build scoreboard
+        run: |
+          status=0
+          python3 tests/conformance/summarize.py --reports reports/*.json --output summary.md || status=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

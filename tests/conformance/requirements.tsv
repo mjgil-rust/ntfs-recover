@@ -1,0 +1,30 @@
+id	pillar	requirement	primary_oracle	layer	tests
+R-GEO-001	geometry	Boot sector is accepted only with NTFS OEM id, sector size 512/4096, nonzero sectors-per-cluster, and a record size that fits the sector	Independent parser + Windows chkdsk	mkntfs + Windows fixtures	clean_readonly
+R-GEO-002	geometry	Cluster count, MFT LCN, and $MFTMirr LCN resolve to in-volume locations	Independent parser + Windows chkdsk	mkntfs + Windows fixtures	clean_readonly
+R-MFT-001	mft	System records 0..15 are checked in every fixture regardless of user data	fsck JSON + Windows chkdsk	mkntfs + Windows fixtures	clean_readonly
+R-MFT-002	mft	Update sequence array (fixup) is validated for every sector and an invalid tail is rejected without writing	Python injector + fsck JSON + repair refusal	mkntfs + Windows fixtures	bad_fixup
+R-MFT-003	mft	$MFT allocation bitmap and in-use record flags agree	fsck JSON + repair-all idempotence	mkntfs + Windows fixtures	clean_readonly, claimed_unmarked
+R-MFT-004	mft	$MFTMirr matches records 0..3; mismatch is detected and repair resynchronises the mirror	Python injector + fsck JSON + Windows chkdsk	mkntfs + Windows fixtures	stale_mirror
+R-ATTR-001	attributes	Resident and non-resident attribute headers, names, value offsets, and attribute lists parse with bounds checks	Rust unit tests + fuzz/mutation tests	all OSes	cargo test
+R-RUN-001	runlists	Signed delta runlist decoding and encoding preserve absolute cluster ranges and reject truncation or invalid nibbles	Rust unit tests + Dafny MftLayout + mutation tests	all OSes	cargo test
+R-RUN-002	runlists	Non-resident metadata streams ($MFT, $Bitmap, $LogFile) are readable only inside the volume	fsck JSON + independent reader	mkntfs + Windows fixtures	clean_readonly, claimed_unmarked
+R-FN-001	names	$FILE_NAME parent references must name a live record with a matching sequence number	fsck JSON + synthetic corruption tests	mkntfs + synthetic suite	clean_readonly, cargo test
+R-FN-002	names	Every live MFT $FILE_NAME has a matching directory index entry and backlink	fsck JSON + Windows chkdsk	mkntfs + Windows fixtures	clean_readonly
+R-I30-001	index	$I30 index root, index allocation blocks, fixups, and key ordering validate on real Windows- and mkntfs-created volumes	fsck JSON + Windows chkdsk	mkntfs + Windows fixtures	clean_readonly
+R-I30-002	index	Directory indexes remain readable and complete after repair (idempotent rebuild, no lost children)	Windows PowerShell readback + Linux ntfscat + extractor hash	mkntfs + Windows fixtures	repair + extract
+R-BMP-001	allocation	Clusters claimed by metadata and file runlists are allocated in $Bitmap	Python injector + fsck JSON + repair-all	mkntfs + Windows fixtures	claimed_unmarked
+R-BMP-002	allocation	Allocated $Bitmap clusters without an owner are reported; release requires --release-unclaimed	Python injector + fsck JSON + repair-all	mkntfs + Windows fixtures	unclaimed_marked
+R-XLK-001	cross-links	Clusters claimed by more than one stream are reported and resolved only under an explicit policy	Synthetic corruption tests + fsck JSON	all OSes	cargo test
+R-LOG-001	journal	Dirty volume flag (0x0001/0x0200) is detected read-only and cleared only by an explicit repair	Python injector + fsck JSON + Windows chkdsk	mkntfs + Windows fixtures	dirty
+R-LOG-002	journal	$LogFile state (empty, clean, pending, indeterminate) is classified from restart pages	Rust unit tests + real sample script	Linux + all OSes	cargo test, check_journal_sample.sh
+R-LOG-003	journal	Pending journal is replayed only through ntfsrecover and only when restart pages agree	Rust integration tests + ntfsrecover oracle	Linux + all OSes	cargo test, check_journal_sample.sh
+R-ORPH-001	orphans	Orphans are reported by default and detached only with an explicit --orphan-policy detach plus backup	Rust integration tests	all OSes	cargo test
+R-SAFE-001	safety	`fsck --check` is strictly read-only and leaves fixture bytes identical	Byte-for-byte hash comparison	all OSes	all scenarios
+R-SAFE-002	safety	`repair-all --execute --output` never modifies the source image and writes only verified sector edits	Source hash comparison + fsck re-check + independent oracle	all OSes	repair scenarios
+R-SAFE-003	safety	Repair is idempotent: a second repair plan of a repaired volume contains zero edits	repair-all JSON	all OSes	repair scenarios
+R-SAFE-004	safety	An unrepairable or blocked finding makes repair-all refuse without writing an output image	repair-all exit status + output existence	mkntfs + Windows fixtures	bad_fixup
+R-DATA-001	data	Every golden regular file survives check, repair, and extraction with an identical SHA-256	Extractor hashes + Windows Get-FileHash + Linux ntfscat	all OSes	clean_extract, repaired extract
+R-ORACLE-001	oracle	Every repaired 512-byte-sector volume passes Windows chkdsk /F with exit code 0 and mounts in Windows	Windows chkdsk + PowerShell readback	Windows runner	all repaired fixtures
+R-ORACLE-002	oracle	Every repaired volume passes ntfsfix -n and independent ntfs-3g reads of all golden files	ntfs-3g oracle	Linux runner	all repaired fixtures
+R-ORACLE-003	oracle	Damaged inputs are rejected by Windows chkdsk before repair (proving the fault is real)	Windows chkdsk	Windows runner	damaged oracle scenarios
+R-ORACLE-004	oracle	Linux ntfsfix -n detects $MFTMirr corruption and rejects it before repair	ntfsfix -n	Linux runner	stale_mirror_damaged_oracle
