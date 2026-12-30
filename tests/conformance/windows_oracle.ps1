@@ -100,10 +100,10 @@ try {
     if ($SizeMB -le 0) {
         $SizeMB = [int][math]::Ceiling($imageLen / 1MB)
     }
-    # One extra MiB for diskpart rounding; one more for the 1 MiB alignment gap
-    # between the start of the disk and the first partition.
-    $partitionMB = $SizeMB + 1
-    $diskMB = $partitionMB + 1
+    # Let diskpart create a maximum-size partition; two extra MiB cover the
+    # 1 MiB alignment gap and MBR/CHS rounding so the partition always fits the
+    # image. The runner checks the partition byte length before copying.
+    $diskMB = $SizeMB + 2
 
     $letter = Get-FreeLetter
 
@@ -111,7 +111,7 @@ try {
 create vdisk file="$vhd" maximum=$diskMB type=fixed
 select vdisk file="$vhd"
 attach vdisk
-create partition primary size=$partitionMB
+create partition primary
 detach vdisk
 "@
     $dpOut = Invoke-DiskPart $__script "create"
