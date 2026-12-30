@@ -58,6 +58,7 @@ pub(crate) struct Options {
     pub allow_partial: bool,
     pub release_unclaimed: bool,
     pub cross_link_policy: String,
+    pub orphan_policy: String,
     pub max_records: Option<usize>,
     pub max_edits: Option<usize>,
     pub json: bool,
@@ -72,6 +73,8 @@ struct Plan {
     notes: Vec<String>,
     /// Live MFT slots that should be freed in the allocation bitmap.
     free_mft_slots: Vec<u64>,
+    /// Cluster ranges to clear in the volume bitmap (detached orphan records).
+    free_clusters: Vec<std::ops::Range<u64>>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -162,6 +165,9 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     ) {
         bail!("unknown cross-link policy: {}", opts.cross_link_policy);
     }
+    if !matches!(opts.orphan_policy.as_str(), "report" | "detach") {
+        bail!("unknown orphan policy: {}", opts.orphan_policy);
+    }
 
     let mut held_claim = in_place_claim(source, opts)?;
     let mut volume = Volume::open_cached(open_source(source)?, false, opts.cache.as_deref())?;
@@ -231,7 +237,7 @@ fn build_plan(
     if plan.blocked.is_empty() {
         plan_extension_bases(volume, report, &mut plan)?;
         plan_file_name_extensions(volume, report, &mut plan)?;
-        plan_parent_references(volume, report, &mut plan)?;
+        plan_parent_references(volume, report, opts, &mut plan)?;
         plan_directory_indexes(volume, report, opts, &mut plan)?;
         plan_mft_allocation(volume, report, opts, &mut plan)?;
         plan_dirty_flag(volume, report, &mut plan)?;
@@ -1002,6 +1008,7 @@ fn scan_parent_dirs(
 fn plan_parent_references(
     volume: &mut Volume,
     report: &Report,
+    opts: &Options,
     plan: &mut Plan,
 ) -> Result<()> {
     let affected: BTreeSet<u64> = report
@@ -1128,6 +1135,7 @@ fn plan_parent_references(
         }
         reported_dirs.clear();
     }
+    let mut detach_candidates: BTreeSet<u64> = BTreeSet::new();
     for number in affected {
         let record = match volume.file_record(number) {
             Ok(record) => record,
@@ -1204,11 +1212,15 @@ fn plan_parent_references(
         }
         if !changed {
             if !ambiguous {
-                plan.block(
-                    "invalid_file_name_parent",
-                    Some(number),
-                    "no matching live parent directory could be proven",
-                );
+                if opts.orphan_policy == "detach" {
+                    detach_candidates.insert(number);
+                } else {
+                    plan.block(
+                        "invalid_file_name_parent",
+                        Some(number),
+                        "no matching live parent directory could be proven",
+                    );
+                }
             }
             continue;
         }
@@ -1224,7 +1236,256 @@ fn plan_parent_references(
             plan.add_edit(edit);
         }
     }
+    if !detach_candidates.is_empty() {
+        plan_detach_orphans(volume, &detach_candidates, plan)?;
+    }
     Ok(())
+}
+
+/// Explicit orphan policy `detach`: detach live records whose directory link
+/// has no provable live parent (and any directory subtree / extension records
+/// only reachable through them), clearing their MFT slots and freeing their
+/// clusters. This deletes unreachable files; use `--backup` to make it
+/// reversible.
+fn plan_detach_orphans(
+    volume: &mut Volume,
+    candidates: &BTreeSet<u64>,
+    plan: &mut Plan,
+) -> Result<()> {
+    let mut base_refs: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut dir_refs: BTreeSet<u64> = BTreeSet::new();
+    for &number in candidates {
+        let record = match volume.file_record(number) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "invalid_file_name_parent",
+                    Some(number),
+                    format!("unreadable orphan candidate: {error:#}"),
+                );
+                continue;
+            }
+        };
+        if !record.header.is_in_use() || !record.header.is_base_record() {
+            plan.block(
+                "invalid_file_name_parent",
+                Some(number),
+                "orphan candidate is not a live base record",
+            );
+            continue;
+        }
+        if record_has_valid_parent_link(volume, &record) {
+            plan.block(
+                "invalid_file_name_parent",
+                Some(number),
+                "record also has a valid parent link; refusing orphan detach",
+            );
+            continue;
+        }
+        let reference = record.reference(number);
+        base_refs.insert(number, reference);
+        if record.header.is_directory() {
+            dir_refs.insert(reference);
+        }
+    }
+    if base_refs.is_empty() {
+        return Ok(());
+    }
+
+    let mut children: std::collections::HashMap<u64, Vec<u64>> =
+        std::collections::HashMap::new();
+    let mut extensions: std::collections::HashMap<u64, Vec<u64>> =
+        std::collections::HashMap::new();
+    volume.try_visit_slots(|_volume, number, record| {
+        let record = match record {
+            Ok(Some(record)) => record,
+            _ => return Ok(()),
+        };
+        if !record.header.is_in_use() {
+            return Ok(());
+        }
+        if !record.header.is_base_record() {
+            extensions
+                .entry(record.header.base_record_reference)
+                .or_default()
+                .push(number);
+            return Ok(());
+        }
+        for attr in record.attrs.iter().filter(|attr| {
+            attr.header.attr_type == ATTR_FILE_NAME && !attr.header.non_resident
+        }) {
+            if let Ok(content) = record.resident(attr) {
+                if content.len() >= 8 {
+                    let parent_ref = u64::from_le_bytes(content[..8].try_into().unwrap());
+                    children.entry(parent_ref).or_default().push(number);
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut all_detached: BTreeSet<u64> = base_refs.keys().copied().collect();
+    let mut detached_base_refs: BTreeSet<u64> = base_refs.values().copied().collect();
+    let mut all_dir_refs = dir_refs.clone();
+    let mut queue: Vec<u64> = all_dir_refs.iter().copied().collect();
+    let mut conflict = false;
+    while let Some(dir_ref) = queue.pop() {
+        let Some(kids) = children.get(&dir_ref) else {
+            continue;
+        };
+        for &child in kids {
+            if all_detached.contains(&child) {
+                continue;
+            }
+            let child_record = match volume.file_record(child) {
+                Ok(record) => record,
+                Err(error) => {
+                    plan.block(
+                        "invalid_file_name_parent",
+                        Some(child),
+                        format!("orphan descendant unreadable: {error:#}"),
+                    );
+                    conflict = true;
+                    continue;
+                }
+            };
+            if !child_record.header.is_in_use() || !child_record.header.is_base_record() {
+                continue;
+            }
+            if record_has_parent_outside(volume, &child_record, &all_dir_refs) {
+                plan.block(
+                    "invalid_file_name_parent",
+                    Some(child),
+                    "orphan descendant is also linked from a live directory; refusing orphan detach",
+                );
+                conflict = true;
+                continue;
+            }
+            all_detached.insert(child);
+            detached_base_refs.insert(child_record.reference(child));
+            if child_record.header.is_directory() {
+                let reference = child_record.reference(child);
+                if all_dir_refs.insert(reference) {
+                    queue.push(reference);
+                }
+            }
+        }
+    }
+    if conflict {
+        for &number in base_refs.keys() {
+            plan.block(
+                "invalid_file_name_parent",
+                Some(number),
+                "orphan detach aborted because a descendant is still referenced",
+            );
+        }
+        return Ok(());
+    }
+    for base_ref in &detached_base_refs {
+        if let Some(exts) = extensions.get(base_ref) {
+            for &extension in exts {
+                all_detached.insert(extension);
+            }
+        }
+    }
+
+    let clusters = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
+    for number in &all_detached {
+        let record = match volume.file_record(*number) {
+            Ok(record) => record,
+            Err(error) => {
+                plan.block(
+                    "invalid_file_name_parent",
+                    Some(*number),
+                    format!("detached record unreadable: {error:#}"),
+                );
+                continue;
+            }
+        };
+        if !record.header.is_in_use() {
+            continue;
+        }
+        for attr in record.attrs.iter().filter(|attr| attr.header.non_resident) {
+            match crate::fsck::physical_runs(&record, attr, clusters) {
+                Ok(runs) => {
+                    for run in runs.into_iter().filter(|run| !run.is_sparse) {
+                        if run.cluster_count > 0 {
+                            plan.free_clusters.push(
+                                run.cluster_offset..run.cluster_offset + run.cluster_count,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    plan.block(
+                        "invalid_file_name_parent",
+                        Some(*number),
+                        format!("detached record has invalid runs: {error:#}"),
+                    );
+                }
+            }
+        }
+        let original = volume.raw_record(*number)?;
+        let mut decoded = record.bytes.clone();
+        let flags = u16::from_le_bytes(decoded[0x16..0x18].try_into().unwrap());
+        decoded[0x16..0x18].copy_from_slice(&(flags & !1u16).to_le_bytes());
+        decoded[0x12..0x14].copy_from_slice(&0u16.to_le_bytes());
+        protect_record(&mut decoded)?;
+        let ranges = volume.record_ranges(*number)?;
+        for edit in split_ranges(
+            &ranges,
+            &original,
+            &decoded,
+            "orphan-detach",
+            &format!("detach orphaned MFT record {number}"),
+        ) {
+            plan.add_edit(edit);
+        }
+        plan.free_mft_slots.push(*number);
+    }
+    Ok(())
+}
+
+fn file_name_parent_refs(volume: &mut Volume, record: &crate::check_volume::Record) -> Vec<(u64, bool)> {
+    let mut links = Vec::new();
+    for attr in record
+        .attrs
+        .iter()
+        .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME && !attr.header.non_resident)
+    {
+        let Ok(content) = record.resident(attr) else {
+            continue;
+        };
+        if content.len() < 8 {
+            continue;
+        }
+        let parent_ref = u64::from_le_bytes(content[..8].try_into().unwrap());
+        let parent_number = parent_ref & crate::check_volume::RECORD_MASK;
+        let valid = volume.file_record(parent_number).is_ok_and(|parent| {
+            parent.header.is_in_use()
+                && parent.header.is_directory()
+                && parent.header.is_base_record()
+                && parent.reference(parent_number) == parent_ref
+        });
+        links.push((parent_ref, valid));
+    }
+    links
+}
+
+fn record_has_valid_parent_link(volume: &mut Volume, record: &crate::check_volume::Record) -> bool {
+    file_name_parent_refs(volume, record)
+        .into_iter()
+        .any(|(_, valid)| valid)
+}
+
+fn record_has_parent_outside(
+    volume: &mut Volume,
+    record: &crate::check_volume::Record,
+    detached_dirs: &BTreeSet<u64>,
+) -> bool {
+    file_name_parent_refs(volume, record)
+        .into_iter()
+        .any(|(parent_ref, valid)| valid && !detached_dirs.contains(&parent_ref))
 }
 
 fn plan_directory_indexes(
@@ -1473,7 +1734,7 @@ fn plan_cluster_bitmap(
     let has_unclaimed = report
         .finding_counts
         .contains_key("unclaimed_allocated_clusters");
-    if !has_missing && !has_unclaimed && extra_claims.is_empty() {
+    if !has_missing && !has_unclaimed && extra_claims.is_empty() && plan.free_clusters.is_empty() {
         return Ok(());
     }
     for &blocker in CLUSTER_OWNERSHIP_BLOCKERS {
@@ -1513,6 +1774,7 @@ fn plan_cluster_bitmap(
             );
         }
     }
+    clear.extend(std::mem::take(&mut plan.free_clusters));
     let mut all_claims: Vec<std::ops::Range<u64>> = Vec::new();
     if has_missing {
         all_claims.extend(claims.iter().cloned());

@@ -552,7 +552,17 @@ pub fn sole_stale_link_to_reserved_record(path: &Path, stale: bool) {
 
 #[allow(dead_code)]
 pub fn volume_check_image(path: &Path, dirty: bool, pending_log: bool, conflicts: bool) -> Vec<u8> {
-    let mut disk = image(path, true, false, false);
+    volume_check_image_with_missing(path, dirty, pending_log, conflicts, false)
+}
+
+pub fn volume_check_image_with_missing(
+    path: &Path,
+    dirty: bool,
+    pending_log: bool,
+    conflicts: bool,
+    missing: bool,
+) -> Vec<u8> {
+    let mut disk = image(path, true, false, missing);
     disk[MFT + 56 + 72 + 24] = 0x6f;
     put64(&mut disk, 56, 5);
     if conflicts {
