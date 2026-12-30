@@ -60,6 +60,21 @@ function Invoke-DiskPart {
     return $text
 }
 
+
+function Detach-Vhd {
+    param([string]$Path, [string]$Tag)
+    try {
+        $__script = @"
+select vdisk file="$Path"
+detach vdisk
+"@
+        [void](Invoke-DiskPart $__script $Tag)
+    }
+    catch {
+        if ($_.Exception.Message -notmatch "already detached") { throw }
+    }
+}
+
 function Get-FreeLetter {
     $used = @()
     foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
@@ -198,16 +213,10 @@ catch {
 }
 finally {
     if ($attached) {
-        try {
-            $__script = @"
-select vdisk file="$vhd"
-detach vdisk
-"@
-            [void](Invoke-DiskPart $__script "detach")
-        }
+        try { Detach-Vhd -Path $vhd -Tag "detach" }
         catch {
             Start-Sleep -Seconds 2
-            try { [void](Invoke-DiskPart "select vdisk file=`"$vhd`"`ndetach vdisk`n" "detach2") } catch { }
+            try { Detach-Vhd -Path $vhd -Tag "detach2" } catch { }
         }
     }
     Save-Result

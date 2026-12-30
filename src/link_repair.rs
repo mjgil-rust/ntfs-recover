@@ -227,6 +227,10 @@ impl Target {
                 "source was replaced during open"
             );
         }
+        // Windows byte-range locks also block reads through the cloned handle
+        // used by Volume, so the advisory lock only applies on Unix where
+        // flock descriptors share access with duplicated handles.
+        #[cfg(unix)]
         if write && info.is_file() {
             file.try_lock().context("lock partition image for repair")?;
         }

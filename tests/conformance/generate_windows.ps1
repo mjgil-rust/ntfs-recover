@@ -43,6 +43,21 @@ function Invoke-DiskPart {
     return $text
 }
 
+
+function Detach-Vhd {
+    param([string]$Path, [string]$Tag)
+    try {
+        $__script = @"
+select vdisk file="$Path"
+detach vdisk
+"@
+        [void](Invoke-DiskPart $__script $Tag)
+    }
+    catch {
+        if ($_.Exception.Message -notmatch "already detached") { throw }
+    }
+}
+
 function Get-FreeLetter {
     $used = @()
     foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
@@ -126,11 +141,7 @@ assign letter=$letter
     # Flush and detach cleanly.
     & fsutil.exe flushvolume "${letter}:" | Out-Null
     try { Write-VolumeCache -DriveLetter $letter -ErrorAction SilentlyContinue } catch { }
-    $__script = @"
-select vdisk file="$vhd"
-detach vdisk
-"@
-    $dpOut = Invoke-DiskPart $__script "detach"
+    Detach-Vhd -Path $vhd -Tag "detach"
     $attached = $false
     Start-Sleep -Seconds 1
 
@@ -189,14 +200,7 @@ detach vdisk
 }
 finally {
     if ($attached) {
-        try {
-            $__script = @"
-select vdisk file="$vhd"
-detach vdisk
-"@
-            [void](Invoke-DiskPart $__script "detach-finally")
-        }
-        catch { }
+        try { Detach-Vhd -Path $vhd -Tag "detach-finally" } catch { }
     }
     try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch { }
 }
