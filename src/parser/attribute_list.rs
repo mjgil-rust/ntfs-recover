@@ -59,13 +59,19 @@ fn parse_list(content: &[u8], strict: bool) -> Result<Vec<AttrListEntry>, ParseE
             }
             break;
         }
+        if strict && !entry_length.is_multiple_of(8) {
+            return Err(ParseError::Generic(format!(
+                "unaligned attribute list entry length at {pos:#x}"
+            )));
+        }
 
         let name_length = read_u8(content, pos + 6)?;
         let name_offset = read_u8(content, pos + 7)?;
         if strict
-            && name_length != 0
-            && (name_offset < 26
-                || u16::from(name_offset) + 2 * u16::from(name_length) > entry_length)
+            && (u16::from(name_offset) > entry_length
+                || (name_length != 0
+                    && (name_offset < 26
+                        || u16::from(name_offset) + 2 * u16::from(name_length) > entry_length)))
         {
             return Err(ParseError::Generic(format!(
                 "invalid attribute list name at {pos:#x}"
@@ -96,4 +102,37 @@ fn parse_list(content: &[u8], strict: bool) -> Result<Vec<AttrListEntry>, ParseE
         )));
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_bytes(length: u16, name_offset: u8, name_length: u8) -> Vec<u8> {
+        let mut entry = vec![0u8; usize::from(length).max(26)];
+        entry[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        entry[4..6].copy_from_slice(&length.to_le_bytes());
+        entry[6] = name_length;
+        entry[7] = name_offset;
+        entry[16..24].copy_from_slice(&1u64.to_le_bytes());
+        entry.truncate(usize::from(length));
+        entry
+    }
+
+    #[test]
+    fn strict_attribute_lists_require_aligned_entries_and_bounded_names() {
+        assert!(parse_attribute_list_strict(&entry_bytes(32, 26, 0)).is_ok());
+        let unpadded = entry_bytes(27, 26, 0);
+        assert!(parse_attribute_list_strict(&unpadded).is_err());
+        assert!(parse_attribute_list(&unpadded).is_ok());
+
+        for offset in [33u8, 40] {
+            let out_of_bounds = entry_bytes(32, offset, 0);
+            assert!(
+                parse_attribute_list_strict(&out_of_bounds).is_err(),
+                "name_offset {offset}"
+            );
+            assert!(parse_attribute_list(&out_of_bounds).is_ok());
+        }
+    }
 }

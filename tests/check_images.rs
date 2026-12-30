@@ -26,13 +26,25 @@ fn path(path: &Path) -> &str {
 }
 
 fn format_image(image: &Path, sector_size: &str) {
+    format_image_with(image, sector_size, "4096");
+}
+
+fn format_image_with(image: &Path, sector_size: &str, cluster_size: &str) {
     fs::File::create(image)
         .unwrap()
         .set_len(32 * 1024 * 1024)
         .unwrap();
     let formatter = std::env::var_os("NTFS_MKNTFS").unwrap_or_else(|| "mkntfs".into());
     let result = Command::new(formatter)
-        .args(["-F", "-Q", "-s", sector_size, "-c", "4096", path(image)])
+        .args([
+            "-F",
+            "-Q",
+            "-s",
+            sector_size,
+            "-c",
+            cluster_size,
+            path(image),
+        ])
         .output()
         .unwrap();
     assert!(result.status.success(), "{}", text(&result));
@@ -733,4 +745,80 @@ fn keeps_a_link_to_a_reserved_record_with_the_same_sequence() {
     assert!(!result.status.success(), "{}", text(&result));
     assert!(!fixed.exists());
     assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires mkntfs, ntfscp, and ntfscluster"]
+fn checks_large_cluster_encodings_across_sectors() {
+    let scratch = Scratch::new();
+    let input = scratch.join("large-cluster.img");
+    let payload = scratch.join("payload.txt");
+    fs::write(&payload, b"large clusters\n").unwrap();
+    for (sector, cluster) in [("512", "131072"), ("1024", "2097152"), ("4096", "2097152")] {
+        fs::File::create(&input)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+        let formatter = std::env::var_os("NTFS_MKNTFS").unwrap_or_else(|| "mkntfs".into());
+        let result = Command::new(formatter)
+            .args(["-F", "-Q", "-s", sector, "-c", cluster, path(&input)])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", text(&result));
+        let copied = Command::new("ntfscp")
+            .args([path(&input), path(&payload), "/Keep.txt"])
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", text(&copied));
+        let result = run(&["check", path(&input), "--json"]);
+        assert!(
+            result.status.success(),
+            "{sector}/{cluster}: {}",
+            text(&result)
+        );
+        let result = run(&["fsck", "--check", path(&input), "--json"]);
+        assert!(
+            result.status.success(),
+            "{sector}/{cluster}: {}",
+            text(&result)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["allocation_comparison_complete"], true);
+    }
+}
+
+#[test]
+#[ignore = "requires mkntfs, ntfscp, and ntfscluster"]
+fn checks_multiblock_directories_on_4k_sectors_with_large_clusters() {
+    let scratch = Scratch::new();
+    let input = scratch.join("multiblock-large-cluster.img");
+    let payload = scratch.join("payload.txt");
+    fs::File::create(&input)
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let formatter = std::env::var_os("NTFS_MKNTFS").unwrap_or_else(|| "mkntfs".into());
+    let result = Command::new(formatter)
+        .args(["-F", "-Q", "-s", "4096", "-c", "65536", path(&input)])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+    for index in 0..46 {
+        let name = format!("/file-{index:02}-with-a-longish-name.txt");
+        fs::write(&payload, format!("contents for {index}\n")).unwrap();
+        let copied = Command::new("ntfscp")
+            .args([path(&input), path(&payload), &name])
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", text(&copied));
+    }
+    let result = run(&["check", path(&input), "--json"]);
+    assert!(result.status.success(), "{}", text(&result));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        report["index_blocks"].as_u64().unwrap() > 1,
+        "{report:#}"
+    );
+    let result = run(&["fsck", "--check", path(&input), "--json"]);
+    assert!(result.status.success(), "{}", text(&result));
 }

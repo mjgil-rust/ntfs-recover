@@ -475,3 +475,52 @@ fn diag_unclaimed_reports_unreferenced_allocated_clusters() {
         serde_json::json!([])
     );
 }
+
+#[test]
+fn reports_unordered_index_entries_without_writing() {
+    let scratch = Scratch::new();
+    let source = scratch.join("unordered-index.img");
+    common::clean_volume_with_upcase(&source);
+    let clean = check(&source, 0);
+    assert_eq!(clean["findings"], serde_json::json!([]));
+    common::reverse_index_entries(&source, common::INDEX);
+    let original = fs::read(&source).unwrap();
+    let report = check(&source, 2);
+    assert!(
+        has(&report, "unordered_index_entry"),
+        "{report:#}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn reports_unordered_mft_attributes_without_writing() {
+    let scratch = Scratch::new();
+    let source = scratch.join("unordered-attrs.img");
+    volume_check_image(&source, false, false, false);
+    common::swap_first_two_attributes(&source, 5);
+    let original = fs::read(&source).unwrap();
+    let report = check(&source, 2);
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["kind"] == "unordered_mft_attributes"
+                && finding["record"] == 5),
+        "{report:#}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn reports_mismatched_backup_boot_sector_without_writing() {
+    let scratch = Scratch::new();
+    let source = scratch.join("backup-boot.img");
+    volume_check_image(&source, false, false, false);
+    common::corrupt_backup_boot_sector(&source);
+    let original = fs::read(&source).unwrap();
+    let report = check(&source, 2);
+    assert!(has(&report, "backup_boot_sector_mismatch"), "{report:#}");
+    assert_eq!(fs::read(&source).unwrap(), original);
+}

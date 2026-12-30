@@ -16,7 +16,7 @@ address the volume (`src/parser/boot_sector.rs`):
 |---|---|
 | `0x03` | OEM ID `"NTFS    "` (8 bytes) |
 | `0x0B` | bytes per sector (512 or 4096; also 1024/2048 accepted) |
-| `0x0D` | sectors per cluster (cluster size = sector × spc, power of two) |
+| `0x0D` | sectors per cluster; `1..128` directly, `240..=253` encodes `2^(256-value)` (cluster sizes above 64 KiB, up to 2 MiB) |
 | `0x28` | total sectors (u64) |
 | `0x30` | cluster of MFT record 0 (`$MFT`) |
 | `0x38` | cluster of the primary copy of `$MFTMirr` record 0 |
@@ -26,7 +26,13 @@ address the volume (`src/parser/boot_sector.rs`):
 | `0x1FE` | `0x55 0xAA` signature |
 
 - `clusters = total_sectors / sectors_per_cluster`; `volume_bytes =
-  total_sectors × sector_size`.
+  total_sectors × sector_size`; cluster size must be a power of two no larger
+  than 2 MiB.
+- The backup boot sector is the sector at byte offset `total_sectors ×
+  sector_size` (one sector past the counted volume; `mkntfs` writes the full
+  logical sector there). `fsck` reports `backup_boot_sector_mismatch` when it
+  differs from the primary or is missing, and `repair-all` copies the primary
+  boot sector back over it.
 - Partition/device addresses are rounded to the device block size; on macOS
   `/dev/rdiskNsM` rejects reads/writes that are not block-aligned (EINVAL) —
   sub-block edits need aligned read-modify-write (`write_target_edits`).
@@ -64,7 +70,10 @@ Record layout (`src/parser/mft_record.rs`, `src/check_volume.rs`):
   compare full references including sequence.
 - `first_attribute_offset >= 48` (multiple of 8), attributes run to
   `0xFFFFFFFF`; each attribute's length is 8-byte aligned and the last
-  attribute must leave room for the terminator.
+  attribute must leave room for the terminator. Attribute types must be in
+  nondecreasing order (`$STANDARD_INFORMATION` 0x10 first); `fsck` reports
+  `unordered_mft_attributes` when they are not, matching `ntfs-3g`'s mount
+  check.
 
 ### `$MFT` bootstrap and splits
 
@@ -100,7 +109,9 @@ Common header (`src/parser/attributes.rs`): type u32 (0x10, 0x20, 0x30, 0x70,
   beyond the volume or inconsistent with `end_vcn`.
 - `$ATTRIBUTE_LIST` (0x20) entries are 32 bytes: attr type u32, length u16,
   name length u8, name offset u8, `start_vcn` u64, `mft_reference` u64,
-  attribute id u16. Extension records have `base_record_reference` set to the
+  attribute id u16. Strict parsing requires 8-byte-aligned entry lengths and a
+  name (when present) contained within its own entry; the name offset may not
+  exceed the entry length even for an unnamed attribute. Extension records have `base_record_reference` set to the
   base record's reference and carry the listed attribute extents (same type,
   id, `start_vcn`).
 - Multi-extent streams must be assembled in ascending `start_vcn` with no
@@ -164,9 +175,10 @@ blocks plus a `$BITMAP` (0xb0, usually resident).
   directory cannot be rebuilt automatically.
 - All allocated index blocks (bits of `$I30` `$BITMAP`) must be reachable in
   the tree; leaf VCNs ascend with key order. A VCN's byte offset =
-  `vcn × vcn_size`, where `vcn_size = min(cluster_size, index_record_size)`
-  (typically cluster size), and the block slot index is `offset /
-  index_record_size`.
+  `vcn × vcn_size`, where `vcn_size` is the cluster size when
+  `cluster_size <= index_record_size`, otherwise the fixed NTFS protection
+  block size 512 (the same rule as `ntfs-3g`'s `index.c`, even on 4 KiB
+  sectors), and the block slot index is `offset / index_record_size`.
 - Root separators must match live `$FILE_NAME` keys; separator capacity is
   the root's allocated node area.
 - Rebuild capacities (block size S): `first` =
@@ -185,8 +197,12 @@ blocks plus a `$BITMAP` (0xb0, usually resident).
 - `check_with_backlinks` compares `$I30` entries against the live `$FILE_NAME`
   links and flags: `missing index entry`, `index target has no matching name`,
   `stale reference` (target record free/zeroed), `duplicate index entry`,
-  `invalid index reference`, `directory_index_unavailable` (unreadable
-  `$I30` stream: noncontiguous extents, non-zero stream flags, bad fixup).
+  `invalid index reference`, `unordered_index_entry` (the iterative in-order
+  traversal of the B-tree is not strictly ordered by NTFS collation: folded
+  through the volume `$UpCase` table, then raw UTF-16 for the case-sensitive
+  tiebreak; falls back to ASCII folding if record 10 has no valid 128 KiB
+  table), `directory_index_unavailable` (unreadable `$I30` stream:
+  noncontiguous extents, non-zero stream flags, bad fixup).
 - **Stale-link removal** (`repair-link`, preview + backup): an index entry is
   provably stale when the target MFT record header is unused, its sequence
   number differs from the reference's sequence (slot reused), and its hard
@@ -327,11 +343,12 @@ blocks plus a `$BITMAP` (0xb0, usually resident).
 ## 11. Verification invariants (`fsck --check`)
 
 Per-volume checks in order: volume flags (`$Volume`), `$LogFile` state, MFT
-bitmap availability, `$MFTMirr` agreement, every initialized MFT slot (slot
-parse, bitmap/header mismatch, non-resident runs valid, directory/file name
-links collected, extension base checks), cluster claims vs `$Bitmap`, then
-every directory's `$I30` (reachability of allocated blocks, fixups, VCN
-stamps, entry keys/parents/backlinks, staleness/duplicates) and
+bitmap availability, `$MFTMirr` agreement, backup boot sector agreement, every
+initialized MFT slot (slot parse, bitmap/header mismatch, nondecreasing
+attribute types, non-resident runs valid, directory/file name links collected,
+extension base checks), cluster claims vs `$Bitmap`, then every directory's
+`$I30` (reachability of allocated blocks, fixups, VCN stamps, in-order
+collation, entry keys/parents/backlinks, staleness/duplicates) and
 `invalid_file_name_parent`. Exit 0 clean, 2 findings/unverifiable, 1 cannot
 scan. `allocation_comparison_complete` requires clean flags/journal and full
 ownership data.

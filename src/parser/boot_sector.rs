@@ -4,7 +4,7 @@ use super::error::*;
 #[derive(Debug, Clone)]
 pub struct BootSector {
     pub bytes_per_sector: u16,
-    pub sectors_per_cluster: u8,
+    pub sectors_per_cluster: u32,
     pub cluster_size: u32,
     pub total_sectors: u64,
     pub mft_start_cluster: u64,
@@ -12,6 +12,29 @@ pub struct BootSector {
     pub mft_record_size: u32,
     pub index_record_size: u32,
     pub volume_serial: u64,
+}
+
+fn parse_record_size(raw: i8, cluster_size: u32, kind: &str) -> Result<u32, ParseError> {
+    if raw > 0 {
+        let clusters = raw as u32;
+        if !matches!(clusters, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+            return Err(ParseError::Generic(format!(
+                "invalid {kind} record size cluster count {clusters}"
+            )));
+        }
+        clusters
+            .checked_mul(cluster_size)
+            .ok_or_else(|| ParseError::Generic(format!("{kind} record size overflow")))
+    } else {
+        let shift = raw.unsigned_abs();
+        if !(9..=31).contains(&shift) {
+            return Err(ParseError::Generic(format!(
+                "invalid {kind} record size encoding {raw}"
+            )));
+        }
+        1u32.checked_shl(u32::from(shift))
+            .ok_or_else(|| ParseError::Generic(format!("invalid {kind} record size")))
+    }
 }
 
 /// The OEM ID for NTFS volumes.
@@ -36,8 +59,21 @@ pub fn parse_boot_sector(buf: &[u8]) -> Result<BootSector, ParseError> {
     }
 
     let bytes_per_sector = read_u16_le(buf, 0x0B)?;
-    let sectors_per_cluster = read_u8(buf, 0x0D)?;
-    let cluster_size = bytes_per_sector as u32 * sectors_per_cluster as u32;
+    let raw_sectors_per_cluster = read_u8(buf, 0x0D)?;
+    // NTFS encodes sectors per cluster as a power of two; values 240..=253
+    // encode 2^(256 - value) for cluster sizes above 64 KiB (up to 2 MiB).
+    let sectors_per_cluster = if matches!(raw_sectors_per_cluster, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128) {
+        u32::from(raw_sectors_per_cluster)
+    } else if (240..=253).contains(&raw_sectors_per_cluster) {
+        1u32 << (256 - u32::from(raw_sectors_per_cluster))
+    } else {
+        return Err(ParseError::Generic(format!(
+            "invalid sectors per cluster value {raw_sectors_per_cluster}"
+        )));
+    };
+    let cluster_size = u32::from(bytes_per_sector)
+        .checked_mul(sectors_per_cluster)
+        .ok_or_else(|| ParseError::Generic("cluster size overflow".into()))?;
 
     let total_sectors = read_u64_le(buf, 0x28)?;
     let mft_start_cluster = read_u64_le(buf, 0x30)?;
@@ -46,21 +82,11 @@ pub fn parse_boot_sector(buf: &[u8]) -> Result<BootSector, ParseError> {
     // MFT record size: if value > 0, it's clusters per record.
     // If < 0, record size = 2^(-value) bytes.
     let raw_mft_size = read_i8(buf, 0x40)?;
-    let mft_record_size = if raw_mft_size > 0 {
-        raw_mft_size as u32 * cluster_size
-    } else {
-        1u32.checked_shl(u32::from(raw_mft_size.unsigned_abs()))
-            .ok_or_else(|| ParseError::Generic("invalid mft record size".into()))?
-    };
+    let mft_record_size = parse_record_size(raw_mft_size, cluster_size, "mft")?;
 
     // Index record size uses the same encoding.
     let raw_index_size = read_i8(buf, 0x44)?;
-    let index_record_size = if raw_index_size > 0 {
-        raw_index_size as u32 * cluster_size
-    } else {
-        1u32.checked_shl(u32::from(raw_index_size.unsigned_abs()))
-            .ok_or_else(|| ParseError::Generic("invalid index record size".into()))?
-    };
+    let index_record_size = parse_record_size(raw_index_size, cluster_size, "index")?;
 
     let volume_serial = read_u64_le(buf, 0x48)?;
 
@@ -116,5 +142,45 @@ mod tests {
         assert_eq!(bs.index_record_size, 4096);
         assert_eq!(bs.total_sectors, 1000000);
         assert_eq!(bs.volume_serial, 0xDEADBEEF);
+    }
+
+    fn boot_with_spc(spc: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        buf[0x03..0x0B].copy_from_slice(b"NTFS    ");
+        buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        buf[0x0D] = spc;
+        buf[0x28..0x30].copy_from_slice(&1000000u64.to_le_bytes());
+        buf[0x30..0x38].copy_from_slice(&10u64.to_le_bytes());
+        buf[0x38..0x40].copy_from_slice(&20u64.to_le_bytes());
+        buf[0x40] = (-10i8) as u8;
+        buf[0x44] = (-12i8) as u8;
+        buf
+    }
+
+    #[test]
+    fn decodes_encoded_sectors_per_cluster_above_64k() {
+        for (spc_byte, sectors_per_cluster) in [(248, 256u32), (247, 512), (244, 4096)] {
+            let bs = parse_boot_sector(&boot_with_spc(spc_byte)).unwrap();
+            assert_eq!(bs.sectors_per_cluster, sectors_per_cluster);
+            assert_eq!(bs.cluster_size, 512 * sectors_per_cluster);
+        }
+        let mut hmm = boot_with_spc(247);
+        hmm[0x0B..0x0D].copy_from_slice(&4096u16.to_le_bytes());
+        let bs = parse_boot_sector(&hmm).unwrap();
+        assert_eq!(bs.sectors_per_cluster, 512);
+        assert_eq!(bs.cluster_size, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn rejects_invalid_cluster_or_record_geometry() {
+        for spc in [0u8, 3, 129, 239, 254, 255] {
+            assert!(parse_boot_sector(&boot_with_spc(spc)).is_err(), "spc {spc}");
+        }
+        let mut zero_record = boot_with_spc(8);
+        zero_record[0x40] = 0;
+        assert!(parse_boot_sector(&zero_record).is_err());
+        let mut zero_index = boot_with_spc(8);
+        zero_index[0x44] = 0;
+        assert!(parse_boot_sector(&zero_index).is_err());
     }
 }

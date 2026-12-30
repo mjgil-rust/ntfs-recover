@@ -263,11 +263,9 @@ pub fn diagnose_index(source: &Path, numbers: &[u64], cache: Option<&Path>, json
     let mut volume = Volume::open_cached(open_source(source)?, false, cache)?;
     let all_keys = crate::directory_index::collect_all_keys(&mut volume)?;
     let block_size = volume.boot.index_record_size as usize;
-    let vcn_size = u64::from(if block_size as u32 >= volume.boot.cluster_size {
-        volume.boot.cluster_size
-    } else {
-        u32::from(volume.boot.bytes_per_sector)
-    });
+    let _ = block_size;
+    let vcn_size =
+        crate::directory_index::index_vcn_size(volume.boot.cluster_size, volume.boot.index_record_size);
     let mut reports = Vec::new();
     for &number in numbers {
         let mut entry = json!({"record": number});

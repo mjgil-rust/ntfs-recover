@@ -657,3 +657,66 @@ fn repair_all_orphan_detach_policy_detaches_unprovable_parent_records() {
     let clean = run(&["fsck", "--check", path(&fixed)]);
     assert!(clean.status.success(), "{}", text(&clean));
 }
+
+#[test]
+fn repair_all_repairs_a_mismatched_backup_boot_sector() {
+    let scratch = Scratch::new();
+    let input = scratch.join("backup-boot.img");
+    let fixed = scratch.join("backup-boot-fixed.img");
+    let clean = common::volume_check_image(&input, false, false, false);
+    common::corrupt_backup_boot_sector(&input);
+    let damaged = fs::read(&input).unwrap();
+    assert_ne!(damaged, clean);
+
+    let dry = run(&["repair-all", path(&input), "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(plan["phases"]["boot-backup"]["edits"], 1, "{plan:#}");
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    assert_eq!(fs::read(&fixed).unwrap(), clean);
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_rebuilds_an_unordered_directory_index() {
+    let scratch = Scratch::new();
+    let input = scratch.join("unordered-index.img");
+    let fixed = scratch.join("unordered-index-fixed.img");
+    common::clean_volume_with_upcase(&input);
+    common::reverse_index_entries(&input, common::INDEX);
+    let damaged = fs::read(&input).unwrap();
+
+    let preflight = run(&["fsck", "--check", path(&input), "--json"]);
+    assert_eq!(preflight.status.code(), Some(2), "{}", text(&preflight));
+    let report: serde_json::Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert!(
+        report["finding_counts"]
+            .as_object()
+            .unwrap()
+            .contains_key("unordered_index_entry"),
+        "{report:#}"
+    );
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}

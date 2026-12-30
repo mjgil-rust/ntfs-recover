@@ -1,5 +1,6 @@
 //! Check NTFS directory names against the live MFT. Repair an isolated resident leaf on a copy.
-use std::collections::HashSet;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -24,6 +25,16 @@ const INDEX_ROOT: u32 = 0x90;
 pub(crate) const INDEX_ALLOCATION: u32 = 0xa0;
 const INDEX_NAME: &str = "$I30";
 const BITMAP_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Unit in bytes of `$I30` index child VCNs (NTFS_BLOCK_SIZE when an index
+/// block is smaller than a cluster, otherwise the cluster size).
+pub(crate) fn index_vcn_size(cluster_size: u32, index_block_size: u32) -> u64 {
+    if cluster_size <= index_block_size {
+        u64::from(cluster_size)
+    } else {
+        crate::check_volume::UPDATE_STRIDE as u64
+    }
+}
 
 mod rebuild;
 #[cfg(test)]
@@ -542,6 +553,9 @@ fn inspect(
             collapse: None,
         });
     }
+    let root_links: Vec<Link> = root.entries.iter().map(|entry| entry.link.clone()).collect();
+    let root_children = root.children.clone();
+    let mut order_nodes: HashMap<u64, (Vec<Link>, Vec<u64>)> = HashMap::new();
     match (allocation, bitmap) {
         (Some(blocks), Some(bitmap)) => {
             let allocated = bitmap
@@ -554,11 +568,7 @@ fn inspect(
                     && bitmap.len() as u64 * 8 >= blocks.len() / block_size,
                 "index allocation and bitmap lengths disagree"
             );
-            let vcn_size = if block_size >= u64::from(volume.boot.cluster_size) {
-                u64::from(volume.boot.cluster_size)
-            } else {
-                u64::from(volume.boot.bytes_per_sector)
-            };
+            let vcn_size = index_vcn_size(volume.boot.cluster_size, index_size);
             let mut seen = HashSet::new();
             while let Some(vcn) = root.children.pop() {
                 let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
@@ -650,6 +660,16 @@ fn inspect(
                         }
                     }
                 }
+                order_nodes.insert(
+                    vcn,
+                    (
+                        node.entries
+                            .iter()
+                            .map(|entry| entry.link.clone())
+                            .collect(),
+                        node.children.clone(),
+                    ),
+                );
                 root.children.extend(node.children);
             }
             ensure!(
@@ -665,6 +685,16 @@ fn inspect(
         _ => bail!("index allocation and bitmap must be present together"),
     }
 
+    {
+        let upcase = volume.upcase_table();
+        check_index_order(
+            &root_links,
+            &root_children,
+            &order_nodes,
+            upcase,
+            &mut inspection.report,
+        )?;
+    }
     if let Some(expected) = expected {
         compare_backlinks(expected, &indexed, &mut inspection.report);
     } else if !forward_only {
@@ -677,6 +707,87 @@ fn inspect(
         )?;
     }
     Ok(inspection)
+}
+
+fn fold_unit(unit: u16, upcase: Option<&[u16]>) -> u16 {
+    match upcase {
+        Some(table) => table.get(usize::from(unit)).copied().unwrap_or(unit),
+        None if (b'a' as u16..=b'z' as u16).contains(&unit) => unit - 32,
+        None => unit,
+    }
+}
+
+fn collate_names(a: &Name, b: &Name, upcase: Option<&[u16]>) -> CmpOrdering {
+    let a_folded: Vec<u16> = a
+        .utf16
+        .iter()
+        .map(|unit| fold_unit(*unit, upcase))
+        .collect();
+    let b_folded: Vec<u16> = b
+        .utf16
+        .iter()
+        .map(|unit| fold_unit(*unit, upcase))
+        .collect();
+    a_folded
+        .cmp(&b_folded)
+        .then_with(|| a.utf16.cmp(&b.utf16))
+}
+
+fn check_index_order(
+    root_links: &[Link],
+    root_children: &[u64],
+    nodes: &HashMap<u64, (Vec<Link>, Vec<u64>)>,
+    upcase: Option<&[u16]>,
+    report: &mut Report,
+) -> Result<()> {
+    enum Action {
+        Node(u64),
+        Key(Link),
+    }
+    fn push(stack: &mut Vec<Action>, entries: &[Link], children: &[u64]) -> Result<()> {
+        if children.is_empty() {
+            for entry in entries.iter().rev() {
+                stack.push(Action::Key(entry.clone()));
+            }
+            return Ok(());
+        }
+        ensure!(
+            children.len() == entries.len() + 1,
+            "index children disagree with entries"
+        );
+        stack.push(Action::Node(*children.last().unwrap()));
+        for index in (0..entries.len()).rev() {
+            stack.push(Action::Key(entries[index].clone()));
+            stack.push(Action::Node(children[index]));
+        }
+        Ok(())
+    }
+    let mut stack = Vec::new();
+    push(&mut stack, root_links, root_children)?;
+    let mut previous: Option<Link> = None;
+    while let Some(action) = stack.pop() {
+        match action {
+            Action::Node(vcn) => {
+                let (entries, children) = nodes
+                    .get(&vcn)
+                    .with_context(|| format!("index node VCN {vcn} missing during order check"))?;
+                push(&mut stack, entries, children)?;
+            }
+            Action::Key(link) => {
+                if let Some(previous) = &previous {
+                    if collate_names(&previous.name, &link.name, upcase) == CmpOrdering::Greater {
+                        report.findings.push(Finding::link(
+                            "unordered_index_entry",
+                            &link,
+                            format!("collation order after {}", previous.display_name()),
+                        ));
+                    }
+                }
+                previous = Some(link);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_node(
@@ -1081,11 +1192,7 @@ fn compute_index_entries(volume: &mut Volume, number: u64) -> Result<Vec<Link>> 
     };
     let index_size = volume.boot.index_record_size as usize;
     let block_size = u64::from(volume.boot.index_record_size);
-    let vcn_size = if block_size >= u64::from(volume.boot.cluster_size) {
-        u64::from(volume.boot.cluster_size)
-    } else {
-        u64::from(volume.boot.bytes_per_sector)
-    };
+    let vcn_size = index_vcn_size(volume.boot.cluster_size, volume.boot.index_record_size);
     let mut seen = HashSet::new();
     let mut pending = root.children;
     while let Some(vcn) = pending.pop() {
@@ -1524,5 +1631,60 @@ impl TemporaryImage {
 impl Drop for TemporaryImage {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> Name {
+        Name {
+            parent: 5,
+            namespace: 1,
+            utf16: text.encode_utf16().collect(),
+        }
+    }
+
+    fn standard_upcase() -> Vec<u16> {
+        (0u16..=u16::MAX)
+            .map(|unit| {
+                if (b'a' as u16..=b'z' as u16).contains(&unit) {
+                    unit - 32
+                } else {
+                    unit
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collation_uses_the_volume_upcase_table_and_case_tiebreak() {
+        let mut table = standard_upcase();
+        table[0xE9] = u16::from(b'A');
+        assert_eq!(
+            collate_names(&name("é.txt"), &name("z.txt"), Some(&table)),
+            CmpOrdering::Less
+        );
+        assert_eq!(
+            collate_names(&name("é.txt"), &name("z.txt"), None),
+            CmpOrdering::Greater
+        );
+        assert_eq!(
+            collate_names(&name("A.txt"), &name("a.txt"), Some(&table)),
+            CmpOrdering::Less
+        );
+        assert_eq!(
+            collate_names(&name("a.txt"), &name("B.txt"), Some(&table)),
+            CmpOrdering::Less
+        );
+    }
+
+    #[test]
+    fn index_vcn_size_matches_ntfs_block_rules() {
+        assert_eq!(index_vcn_size(4096, 4096), 4096);
+        assert_eq!(index_vcn_size(4096, 8192), 4096);
+        assert_eq!(index_vcn_size(65536, 4096), 512);
+        assert_eq!(index_vcn_size(2 * 1024 * 1024, 4096), 512);
     }
 }
