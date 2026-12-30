@@ -338,6 +338,84 @@ fn repair_all_quarantine_copy_reallocates_the_later_cross_linked_claim() {
 }
 
 #[test]
+fn repair_all_quarantine_copy_moves_the_index_when_the_later_run_list_cannot_grow() {
+    let scratch = Scratch::new();
+    let input = scratch.join("cross-copy-full.img");
+    let fixed = scratch.join("cross-copy-fixed.img");
+    common::cross_link_with_full_later_record(&input);
+    let original = fs::read(&input).unwrap();
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+        "--cross-link-policy",
+        "quarantine-copy",
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed), "--json"]);
+    assert!(check.status.success(), "{}", text(&check));
+
+    let repaired = fs::read(&fixed).unwrap();
+    let later = common::MFT + 8 * common::RECORD;
+    assert_eq!(
+        repaired[later..later + common::RECORD],
+        original[later..later + common::RECORD],
+    );
+    assert_eq!(
+        repaired[common::INDEX..common::INDEX + 4096],
+        original[common::INDEX..common::INDEX + 4096],
+    );
+
+    let mut damaged = original;
+    damaged[common::INDEX] = 0;
+    fs::write(&input, damaged).unwrap();
+    let dry = run(&[
+        "repair-all",
+        path(&input),
+        "--cross-link-policy",
+        "quarantine-copy",
+        "--json",
+    ]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(plan["phases"]["directory-index"].is_null(), "{}", text(&dry));
+    assert!(
+        text(&dry).contains("index rebuild touches cross-linked clusters"),
+        "{}",
+        text(&dry)
+    );
+}
+
+#[test]
+fn repair_all_grows_the_index_root_and_sets_the_shifted_bitmap() {
+    let scratch = Scratch::new();
+    let input = scratch.join("bad-child.img");
+    let fixed = scratch.join("fixed-child.img");
+    let cache = scratch.join("diagnostics.cache");
+    common::index_with_bad_child_and_later_slot(&input);
+
+    let before = run(&["fsck", "--check", path(&input)]);
+    assert_eq!(before.status.code(), Some(2), "{}", text(&before));
+    assert!(text(&before).contains("index child VCN 3 points outside allocated blocks"));
+    let dry = run(&["repair-all", path(&input), "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let execute = run(&["repair-all", path(&input), "--execute", "--output", path(&fixed)]);
+    assert!(execute.status.success(), "{}", text(&execute));
+
+    let diagnostic = run(&[
+        "diag-index", path(&fixed), "--record", "5", "--cache", path(&cache), "--json",
+    ]);
+    assert!(diagnostic.status.success(), "{}", text(&diagnostic));
+    assert!(cache.exists());
+    let json: serde_json::Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+    assert_eq!(json["records"][0]["bitmap_slots"], serde_json::json!([0, 1]));
+    assert_eq!(json["records"][0]["root"]["children_list"], serde_json::json!([0, 1]));
+}
+
+#[test]
 fn repair_all_reports_pending_journal_replay_in_dry_run() {
     let scratch = Scratch::new();
     let input = scratch.join("pending.img");

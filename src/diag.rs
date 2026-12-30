@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 use crate::check_volume::{open_source, Volume, RECORD_MASK};
 use crate::directory_index::resolve_index_attributes;
 use crate::parser::attribute_list::parse_attribute_list_strict;
-use crate::parser::attributes::{Attribute, ATTR_ATTRIBUTE_LIST, ATTR_DATA};
+use crate::parser::attributes::{Attribute, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME};
 use crate::parser::data_runs::decode_data_runs_strict;
+use crate::parser::filename::parse_filename_attr;
 
 fn attribute_name(record: &crate::check_volume::Record, attr: &Attribute) -> Option<String> {
     let length = usize::from(attr.header.name_length);
@@ -81,8 +82,8 @@ fn attribute_json(record: &crate::check_volume::Record, attr: &Attribute) -> Val
 }
 
 /// Dump structural facts about the given MFT records without writing anything.
-pub fn diagnose(source: &Path, numbers: &[u64], json: bool) -> Result<()> {
-    let mut volume = Volume::open(open_source(source)?, false)?;
+pub fn diagnose(source: &Path, numbers: &[u64], cache: Option<&Path>, json: bool) -> Result<()> {
+    let mut volume = Volume::open_cached(open_source(source)?, false, cache)?;
     let mut reports = Vec::new();
     for &number in numbers {
         let mut entry = json!({"record": number});
@@ -114,6 +115,29 @@ pub fn diagnose(source: &Path, numbers: &[u64], json: bool) -> Result<()> {
             .attrs
             .iter()
             .map(|attr| attribute_json(&record, attr))
+            .collect::<Vec<_>>());
+        entry["file_names"] = json!(record
+            .attrs
+            .iter()
+            .filter(|attr| attr.header.attr_type == ATTR_FILE_NAME && !attr.header.non_resident)
+            .map(|attr| {
+                let name = record
+                    .resident(attr)
+                    .and_then(|bytes| parse_filename_attr(bytes).map_err(Into::into));
+                match name {
+                    Ok(name) => json!({
+                        "attribute_id": attr.header.attribute_id,
+                        "name": name.filename,
+                        "namespace": name.namespace,
+                        "parent_record": name.parent_record_number,
+                        "parent_reference": format!("{:#018x}", name.parent_reference),
+                    }),
+                    Err(error) => json!({
+                        "attribute_id": attr.header.attribute_id,
+                        "error": format!("{error:#}"),
+                    }),
+                }
+            })
             .collect::<Vec<_>>());
         if let Ok(Some(list_attr)) = record.named(ATTR_ATTRIBUTE_LIST, "") {
             match volume.attribute_bytes(&record, list_attr, 16 * 1024 * 1024) {
@@ -235,8 +259,8 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32> {
 
 /// Describe the `$I30` index tree of live directories together with the live
 /// key volume from the MFT (read-only; walks the whole MFT once).
-pub fn diagnose_index(source: &Path, numbers: &[u64], json: bool) -> Result<()> {
-    let mut volume = Volume::open(open_source(source)?, false)?;
+pub fn diagnose_index(source: &Path, numbers: &[u64], cache: Option<&Path>, json: bool) -> Result<()> {
+    let mut volume = Volume::open_cached(open_source(source)?, false, cache)?;
     let all_keys = crate::directory_index::collect_all_keys(&mut volume)?;
     let block_size = volume.boot.index_record_size as usize;
     let vcn_size = u64::from(if block_size as u32 >= volume.boot.cluster_size {
@@ -419,8 +443,13 @@ fn node_summary(node: &[u8]) -> Result<serde_json::Value> {
 
 /// Reproduce the extension-base and MFT allocation predicate for a set of
 /// extension records (read-only).
-pub fn diagnose_extension(source: &Path, numbers: &[u64], json: bool) -> Result<()> {
-    let mut volume = Volume::open(open_source(source)?, true)?;
+pub fn diagnose_extension(
+    source: &Path,
+    numbers: &[u64],
+    cache: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let mut volume = Volume::open_cached(open_source(source)?, true, cache)?;
     let mut reports = Vec::new();
     for &number in numbers {
         let mut entry = json!({"record": number});

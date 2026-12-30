@@ -1,5 +1,44 @@
 # Remaining 2TB repair plan
 
+## Checkpoint after v10
+
+`repair-exec-2tb-v10.json` records 151 applied edits and three remaining
+classes. The directory at MFT 5810910 has a root child pointing at VCN 3,
+with only two mapped blocks and slot 0 set in the bitmap. The rebuild must
+update the new root and its bitmap together when root growth moves the
+bitmap attribute. The remaining cross-link is cluster 131243099, shared by
+MFT 5812272's `$I30` allocation and MFT 5646127's data extent. Under
+`quarantine-copy`, an isolated cross-link can now be resolved by relocating
+the index allocation when the later claim has no run-list space. This
+preserves the bytes currently present at the original cluster. Verify the
+affected file against a known-good copy if one is available.
+
+The 138 unproven `$FILE_NAME` parent references group into eight old
+generations on the captured v10 metadata.
+
+| Parent MFT record | Referenced sequence | Current record | Live links |
+|---|---:|---|---:|
+| 5811782 | 2 | Deleted directory `acroform` | 60 |
+| 5810987 | 3 | Deleted directory `structures` | 46 |
+| 5811205 | 1 | Reused for a file | 20 |
+| 5795710 | 1 | Reused for a file | 4 |
+| 5807243 | 1 | Deleted directory `@pdf-lib` | 3 |
+| 5796772 | 1 | Deleted directory `lib` | 2 |
+| 9638719 | 2 | Reused for a file | 2 |
+| 9678570 | 2 | Reused for a file | 1 |
+
+The records include two directories. Recovering the unresolved links
+requires a proven live parent or an explicit recovery destination for each
+group. A partially repaired volume will still report them in its
+post-repair check.
+
+For the next live run, identify the partition by UUID, hold the macOS mount
+blocker through verification, and save a new `--backup` file. Start a fresh
+cache after the intervening read-write mount and reuse it during the unmounted
+run. Use the built-in post-repair report as the verification result.
+
+## Earlier investigation
+
 Status after the in-place `repair-all` run of 2026-12-28 19:36–20:25 EST
 (log: `~/ntfs-repair-backups/repair-all-20261228-193617.log`):
 
@@ -198,10 +237,10 @@ disappear once the rebuild works.)
 2. Dry-run again: `planned_edits > 0`, `blocked == []` for the fixed
    classes, and `preflight.finding_counts` shows only what is not yet
    implemented.
-3. `--execute --no-backup --yes-no-backup …` (unmount first:
-   `diskutil unmount /dev/disk4s1`; the retry loop is `fix-2tb-drive.sh`).
-   Expect exit 2 until every class in the table is gone.
-4. `rust-ntfs-recover fsck --check /dev/rdisk4s1` → exit 0, 0 findings.
+3. Unmount the partition identified by its UUID and execute with
+   `--backup <new-file>`. Expect exit 2 while findings remain.
+4. Read the built-in post-repair check. Exit 0 means the check found no
+   remaining inconsistencies.
 5. Remount (`ntfs-3g` via Mounty at `~/.mounty/2tb`, or macOS fskit
    read-only) and confirm the volume reads. OpenMTP is out of scope.
 

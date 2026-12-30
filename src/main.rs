@@ -63,7 +63,7 @@ struct Cli {
     #[arg(long, default_value_t = num_cpus(), global = true)]
     threads: usize,
 
-    /// Persistent read cache for repeated fsck/repair-all metadata passes.
+    /// Persistent read cache for fsck, repair-all, and record/index diagnostics.
     #[arg(long, global = true)]
     cache: Option<PathBuf>,
 
@@ -486,7 +486,7 @@ fn main() -> Result<()> {
             records,
             json,
         } => {
-            diag::diagnose_extension(&source, &records, json)?;
+            diag::diagnose_extension(&source, &records, cli.cache.as_deref(), json)?;
         }
 
         Commands::DiagIndex {
@@ -494,7 +494,7 @@ fn main() -> Result<()> {
             records,
             json,
         } => {
-            diag::diagnose_index(&source, &records, json)?;
+            diag::diagnose_index(&source, &records, cli.cache.as_deref(), json)?;
         }
 
         Commands::DiagRecord {
@@ -502,7 +502,7 @@ fn main() -> Result<()> {
             records,
             json,
         } => {
-            diag::diagnose(&source, &records, json)?;
+            diag::diagnose(&source, &records, cli.cache.as_deref(), json)?;
         }
 
         Commands::RestoreRepair { source, backup } => {

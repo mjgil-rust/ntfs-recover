@@ -539,7 +539,6 @@ pub(crate) fn plan_rebuild_index(
                 );
                 vcns.push(offset / vcn_size);
             }
-            let mut bitmap_was_empty = false;
             if vcns.is_empty() {
                 // A damaged $I30 bitmap sometimes has no bits set while the
                 // resident root still references the allocated leaf block(s).
@@ -550,11 +549,9 @@ pub(crate) fn plan_rebuild_index(
                     "index bitmap has no allocated blocks"
                 );
                 vcns = root_node.children.clone();
-                bitmap_was_empty = true;
             }
             vcns.sort_unstable();
             vcns.dedup();
-            let original_vcns = vcns.clone();
             // Blocks already mapped by the INDEX_ALLOCATION stream may be used
             // by adding them to the $I30 bitmap (e.g. a second leaf that was
             // preallocated but never marked, or extra blocks to absorb keys).
@@ -570,8 +567,18 @@ pub(crate) fn plan_rebuild_index(
             }
             available.sort_unstable();
             available.dedup();
-            let mut active = vcns.clone();
-            let mut tree_edits = loop {
+            let mut active = vcns;
+            let tree_edits = loop {
+                let mut updated_bitmap = bitmap.clone();
+                for &vcn in &active {
+                    let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
+                    let slot = usize::try_from(offset / block_size as u64)?;
+                    ensure!(
+                        slot / 8 < updated_bitmap.len(),
+                        "index bitmap is too short for slot {slot}"
+                    );
+                    updated_bitmap[slot / 8] |= 1 << (slot % 8);
+                }
                 match plan_index_tree(
                     volume,
                     &resolved,
@@ -581,12 +588,14 @@ pub(crate) fn plan_rebuild_index(
                     &active,
                     block_size,
                     vcn_size,
+                    (&updated_bitmap != bitmap).then_some(updated_bitmap.as_slice()),
                 ) {
                     Ok(tree_edits) => break tree_edits,
                     Err(error) => {
-                        let Some(next) =
-                            available.iter().copied().find(|vcn| !active.contains(vcn))
-                        else {
+                        let Some(next) = available.iter().copied().find(|vcn| {
+                            let slot = vcn * vcn_size / block_size as u64;
+                            slot / 8 < bitmap.len() as u64 && !active.contains(vcn)
+                        }) else {
                             return Err(error).with_context(|| {
                                 format!("rebuilding directory index for MFT {number}")
                             });
@@ -596,27 +605,7 @@ pub(crate) fn plan_rebuild_index(
                     }
                 }
             };
-            let mut slots_to_set: Vec<u64> = Vec::new();
-            if bitmap_was_empty {
-                slots_to_set.extend_from_slice(&active);
-            } else {
-                for vcn in &active {
-                    if !original_vcns.contains(vcn) {
-                        slots_to_set.push(*vcn);
-                    }
-                }
-            }
-            for vcn in slots_to_set {
-                tree_edits.extend(bitmap_set_slot_edit(
-                    volume,
-                    &resolved,
-                    number,
-                    block_size,
-                    vcn,
-                    vcn_size,
-                )?);
-            }
-            edits.extend(merge_edits(tree_edits)?);
+            edits.extend(tree_edits);
         }
         _ => anyhow::bail!("directory index allocation and bitmap must both be present"),
     }
@@ -642,59 +631,6 @@ fn block_edit(
     ))
 }
 
-/// Set the `$I30` bitmap bit for one index slot (used when the bitmap was
-/// zero while the root still referenced the block).
-fn bitmap_set_slot_edit(
-    volume: &mut Volume,
-    resolved: &ResolvedIndex,
-    number: u64,
-    block_size: usize,
-    vcn: u64,
-    vcn_size: u64,
-) -> Result<Vec<SectorEdit>> {
-    let Some((owner, _, _, _)) = resolved.bitmap_resident else {
-        anyhow::bail!("nonresident $I30 bitmap has no allocated blocks");
-    };
-    let bitmap = resolved
-        .bitmap
-        .as_ref()
-        .context("index bitmap attribute missing")?;
-    let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
-    let slot = (offset / block_size as u64) as usize;
-    let mut updated = bitmap.clone();
-    ensure!(
-        slot / 8 < updated.len(),
-        "index bitmap is too short for slot {slot}"
-    );
-    updated[slot / 8] |= 1 << (slot % 8);
-    let edits = volume.plan_attr_bytes_edits(owner, ATTR_BITMAP, INDEX_NAME, &updated)?;
-    Ok(edits
-        .into_iter()
-        .map(|(offset, original, replacement)| {
-            SectorEdit::new(
-                offset,
-                original,
-                replacement,
-                "directory-index",
-                format!("set $I30 index bitmap slot {slot} for directory MFT {number}"),
-            )
-        })
-        .collect())
-}
-
-/// Rewrite the INDEX_ROOT node with one child leaf (single-block allocation).
-fn root_child_edit(
-    volume: &mut Volume,
-    resolved: &ResolvedIndex,
-    number: u64,
-    keys: &[Key],
-    vcn: u64,
-    separator: &Option<usize>,
-) -> Result<Vec<SectorEdit>> {
-    let separators: Vec<(usize, u64)> = separator.iter().map(|&index| (index, vcn)).collect();
-    root_entries_edit(volume, resolved, number, keys, &separators, vcn)
-}
-
 /// Rewrite the INDEX_ROOT node with explicit child pointers, growing the
 /// resident attribute into record slack when the new separators need more room.
 fn root_entries_edit(
@@ -704,6 +640,7 @@ fn root_entries_edit(
     keys: &[Key],
     separators: &[(usize, u64)],
     terminal: u64,
+    bitmap: Option<&[u8]>,
 ) -> Result<Vec<SectorEdit>> {
     let root_data = &resolved.root_data;
     let node = &root_data[NODE_HEADER..];
@@ -741,48 +678,46 @@ fn root_entries_edit(
     target.bytes[start..start + NODE_HEADER]
         .copy_from_slice(&root_data[..NODE_HEADER]);
     target.bytes[start + NODE_HEADER..start + new_root_len].copy_from_slice(&block);
+    let mut bitmap_edits = Vec::new();
+    if let Some(bitmap) = bitmap {
+        let (owner, attr_offset, content_offset, len) = resolved
+            .bitmap_resident
+            .context("updating a nonresident $I30 bitmap is unsupported")?;
+        if owner == root_record {
+            // Growing the root moves every following attribute, including its bitmap.
+            let shift = if attr_offset > resolved.root_attr_offset {
+                delta
+            } else {
+                0
+            };
+            let start = attr_offset + shift + content_offset;
+            target.bytes[start..start + len].copy_from_slice(bitmap);
+        } else {
+            for (offset, original, replacement) in
+                volume.plan_attr_bytes_edits(owner, ATTR_BITMAP, INDEX_NAME, bitmap)?
+            {
+                bitmap_edits.push(SectorEdit::new(
+                    offset,
+                    original,
+                    replacement,
+                    "directory-index",
+                    format!("update $I30 index bitmap for directory MFT {number}"),
+                ));
+            }
+        }
+    }
     protect_record(&mut target.bytes)?;
     let original_record = volume.raw_record(root_record)?;
     let ranges = volume.record_ranges(root_record)?;
     let description = format!("rebuild index root for directory MFT {number}");
-    Ok(split_ranges(
+    bitmap_edits.extend(split_ranges(
         &ranges,
         &original_record,
         &target.bytes,
         "directory-index",
         &description,
-    ))
-}
-
-/// Merge overlapping edits that share the same range and original bytes,
-/// combining disjoint byte changes (for example a root rewrite and a bitmap
-/// bit set in the same MFT record).
-fn merge_edits(edits: Vec<SectorEdit>) -> Result<Vec<SectorEdit>> {
-    let mut merged: Vec<SectorEdit> = Vec::new();
-    for edit in edits {
-        if let Some(existing) = merged.iter_mut().find(|candidate| {
-            candidate.offset == edit.offset
-                && candidate.original == edit.original
-                && candidate.replacement.len() == edit.replacement.len()
-        }) {
-            for index in 0..existing.replacement.len() {
-                if edit.replacement[index] != edit.original[index] {
-                    if existing.replacement[index] != edit.original[index]
-                        && existing.replacement[index] != edit.replacement[index]
-                    {
-                        anyhow::bail!(
-                            "conflicting directory index edits at offset {:#x}",
-                            existing.offset + index as u64
-                        );
-                    }
-                    existing.replacement[index] = edit.replacement[index];
-                }
-            }
-        } else {
-            merged.push(edit);
-        }
-    }
-    Ok(merged)
+    ));
+    Ok(bitmap_edits)
 }
 
 fn root_capacity_with_growth(volume: &mut Volume, resolved: &ResolvedIndex) -> Result<usize> {
@@ -812,6 +747,7 @@ fn plan_index_tree(
     vcns: &[u64],
     block_size: usize,
     vcn_size: u64,
+    bitmap: Option<&[u8]>,
 ) -> Result<Vec<SectorEdit>> {
     let root_data = &resolved.root_data;
     let mut edits = Vec::new();
@@ -827,14 +763,15 @@ fn plan_index_tree(
             format!("rebuild index leaf VCN {vcn} for directory MFT {number}"),
         )?);
         let root_node = Node::parse(root_data.get(16..).context("truncated INDEX_ROOT")?)?;
-        if !(root_node.entries.is_empty() && root_node.children == vec![vcn]) {
-            edits.extend(root_child_edit(
+        if bitmap.is_some() || !root_node.entries.is_empty() || root_node.children != vec![vcn] {
+            edits.extend(root_entries_edit(
                 volume,
                 resolved,
                 number,
                 keys,
+                &[],
                 vcn,
-                &None,
+                bitmap,
             )?);
         }
         return Ok(edits);
@@ -878,6 +815,7 @@ fn plan_index_tree(
         keys,
         &built.root_separators,
         built.root_terminal,
+        bitmap,
     )?);
     Ok(edits)
 }

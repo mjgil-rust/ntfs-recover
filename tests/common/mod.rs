@@ -257,6 +257,86 @@ pub fn cross_link_index_cluster(path: &Path) {
     fs::write(path, disk).unwrap();
 }
 
+fn add_upcase_space(disk: &mut Vec<u8>) {
+    disk.resize(49 * CLUSTER, 0);
+    let sectors = disk.len() as u64 / 512;
+    put64(disk, 40, sectors - 1);
+    for unit in 0u16..=u16::MAX {
+        let folded = if unit <= 127 {
+            u16::from((unit as u8).to_ascii_uppercase())
+        } else {
+            unit
+        };
+        put16(disk, 16 * CLUSTER + usize::from(unit) * 2, folded);
+    }
+}
+
+#[allow(dead_code)]
+pub fn index_with_bad_child_and_later_slot(path: &Path) {
+    let mut disk = volume_check_image(path, false, false, false);
+    add_upcase_space(&mut disk);
+    disk[MFT + 56 + 72 + 25] = 0xff;
+    disk.copy_within(MFT..MFT + CLUSTER, 5 * CLUSTER);
+    let allocation_bits = [0xff, 0x03, 0xff, 0xff, 0xff, 0xff, 1];
+    record(&mut disk, 6, 6, IN_USE, &[resident(0x80, "", &allocation_bits)]);
+    let mut root = vec![0; 56];
+    put32(&mut root, 0, 0x30);
+    put32(&mut root, 4, 1);
+    put32(&mut root, 8, CLUSTER as u32);
+    root[12] = 1;
+    node(&mut root[16..], 16, &[], Some(3));
+    let mut allocation = nonresident(0xa0, "$I30", 6, 2);
+    allocation[72..80].copy_from_slice(&[0x11, 1, 6, 0x11, 1, 3, 0, 0]);
+    record(
+        &mut disk,
+        5,
+        5,
+        IN_USE | 2,
+        &[resident(0x90, "$I30", &root), allocation, resident(0xb0, "$I30", &[1])],
+    );
+    for number in 8..16 {
+        let name = format!("{number:02}-{}", "x".repeat(230));
+        let mut attrs = vec![resident(0x30, "", &filename(&name))];
+        if number == 10 {
+            attrs.push(nonresident(0x80, "", 16, 32));
+        }
+        record(&mut disk, number, 1, IN_USE, &attrs);
+    }
+    fs::write(path, disk).unwrap();
+}
+
+#[allow(dead_code)]
+pub fn cross_link_with_full_later_record(path: &Path) {
+    let mut disk = volume_check_image(path, false, false, false);
+    add_upcase_space(&mut disk);
+    record(&mut disk, 2, 2, IN_USE, &[nonresident(0x80, "", 12, 2)]);
+    disk.copy_within(MFT..MFT + CLUSTER, 5 * CLUSTER);
+    disk[7 * CLUSTER..9 * CLUSTER].fill(0);
+    disk[12 * CLUSTER..14 * CLUSTER].fill(0xff);
+    let allocation_bits = [0xff, 0x38, 0xff, 0xff, 0xff, 0xff, 1];
+    record(&mut disk, 6, 6, IN_USE, &[resident(0x80, "", &allocation_bits)]);
+    record(
+        &mut disk,
+        10,
+        2,
+        IN_USE,
+        &[resident(0x30, "", &filename("Other.txt")), nonresident(0x80, "", 16, 32)],
+    );
+
+    let mut data = nonresident(0x80, "", 6, 3);
+    data[64..72].copy_from_slice(&[0x11, 2, 6, 0x11, 1, 5, 0, 0]);
+    let name = resident(0x30, "", &filename("Keep.txt"));
+    let padding = RECORD - 56 - name.len() - data.len() - 8 - 24;
+    record(
+        &mut disk,
+        8,
+        4,
+        IN_USE,
+        &[name, data, resident(0x100, "", &vec![0; padding])],
+    );
+    fs::write(path, disk).unwrap();
+}
+
 #[allow(dead_code)]
 pub fn image_with_hard_link(path: &Path, alias_indexed: bool) -> Vec<u8> {
     let mut disk = volume_check_image(path, false, false, false);

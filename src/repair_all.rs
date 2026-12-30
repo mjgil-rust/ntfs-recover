@@ -26,6 +26,12 @@ use crate::parser::data_runs::{decode_data_runs_strict, encode_data_runs, DataRu
 use crate::repair_plan::{split_ranges, SectorEdit};
 
 const VOLUME_INFORMATION: u32 = 0x70;
+const CLUSTER_OWNERSHIP_BLOCKERS: &[&str] = &[
+    "invalid_cluster_run",
+    "mft_bitmap_unavailable",
+    "volume_bitmap_unavailable",
+    "invalid_mft_slot",
+];
 const INDEX_KINDS: &[&str] = &[
     "directory_index_unavailable",
     "missing index entry",
@@ -1263,6 +1269,14 @@ fn plan_directory_indexes(
         }
     };
     let mut processed = 0usize;
+    let cluster_size = u64::from(volume.boot.cluster_size);
+    let shared_index_ranges: Vec<_> = report
+        .all_findings
+        .iter()
+        .filter(|finding| finding.kind == "cross_linked_clusters")
+        .filter_map(|finding| parse_cross_link_detail(&finding.detail))
+        .map(|link| link.range.start * cluster_size..link.range.end * cluster_size)
+        .collect();
     for number in affected {
         if opts.max_records.is_some_and(|limit| processed >= limit) {
             plan.block(
@@ -1274,7 +1288,21 @@ fn plan_directory_indexes(
         }
         processed += 1;
         match directory_index::plan_rebuild_index(volume, number, &all_keys) {
-            Ok(edits) => {
+            Ok(mut edits) => {
+                edits.retain(|edit| edit.original != edit.replacement);
+                if edits.iter().any(|edit| {
+                    shared_index_ranges.iter().any(|range| {
+                        edit.offset < range.end
+                            && range.start < edit.offset + edit.original.len() as u64
+                    })
+                }) {
+                    plan.block(
+                        "directory_index_repair_unavailable",
+                        Some(number),
+                        "index rebuild touches cross-linked clusters; resolve the cross-link first",
+                    );
+                    continue;
+                }
                 if edits.is_empty() {
                     plan.notes.push(format!(
                         "directory MFT {number}: index already matches live names; no edit planned"
@@ -1448,12 +1476,7 @@ fn plan_cluster_bitmap(
     if !has_missing && !has_unclaimed && extra_claims.is_empty() {
         return Ok(());
     }
-    for blocker in [
-        "invalid_cluster_run",
-        "mft_bitmap_unavailable",
-        "volume_bitmap_unavailable",
-        "invalid_mft_slot",
-    ] {
+    for &blocker in CLUSTER_OWNERSHIP_BLOCKERS {
         if report.finding_counts.contains_key(blocker) {
             plan.block(
                 "cluster_bitmap_repair_unavailable",
@@ -1630,7 +1653,97 @@ fn plan_cross_links(
         return Ok(Vec::new());
     }
     let quarantine = opts.cross_link_policy == "quarantine-copy";
+    if quarantine {
+        if let Some(&blocker) = CLUSTER_OWNERSHIP_BLOCKERS
+            .iter()
+            .find(|&&kind| report.finding_counts.contains_key(kind))
+        {
+            plan.block(
+                "cross_linked_clusters",
+                None,
+                format!("cannot reserve quarantine clusters while {blocker} remains"),
+            );
+            return Ok(Vec::new());
+        }
+    }
+    let mut ranges_by_claim = BTreeMap::new();
+    let mut isolated_link = None;
+    for finding in &report.all_findings {
+        if finding.kind != "cross_linked_clusters" {
+            continue;
+        }
+        let Some(link) = parse_cross_link_detail(&finding.detail) else {
+            plan.block(
+                "cross_linked_clusters",
+                finding.record,
+                format!("unrecognized cross-link detail: {}", finding.detail),
+            );
+            continue;
+        };
+        ranges_by_claim
+            .entry(link.later)
+            .or_insert_with(Vec::new)
+            .push(link.range.clone());
+        if count == 1 && link.earlier.0 != link.later.0 {
+            isolated_link = Some(link);
+        }
+    }
+    let mut trial = Plan::default();
+    let mut extra_claims =
+        plan_cross_link_claims(volume, claims, quarantine, ranges_by_claim, &mut trial)?;
+    if let Some(link) =
+        isolated_link.filter(|_| quarantine && trial.edits.is_empty() && !trial.blocked.is_empty())
+    {
+        let (owner, attr_id) = link.earlier;
+        // An isolated directory index claim can be relocated without changing the
+        // contents of the other claimant or creating holes in either stream.
+        if volume.file_record(owner).is_ok_and(|record| {
+            record.attrs.iter().any(|attr| {
+                attr.header.attribute_id == attr_id
+                    && attr.header.attr_type == directory_index::INDEX_ALLOCATION
+                    && attr.header.non_resident
+                    && attr.header.flags == 0
+            })
+        }) {
+            let mut alternative = Plan::default();
+            let relocated = plan_cross_link_claims(
+                volume,
+                claims,
+                true,
+                BTreeMap::from([(link.earlier, vec![link.range])]),
+                &mut alternative,
+            )?;
+            if alternative.blocked.is_empty()
+                && !relocated.is_empty()
+                && alternative.edits.iter().all(|edit| {
+                    plan.edits.iter().all(|existing| {
+                        edit.offset + edit.original.len() as u64 <= existing.offset
+                            || existing.offset + existing.original.len() as u64 <= edit.offset
+                    })
+                })
+            {
+                trial = alternative;
+                extra_claims = relocated;
+                plan.notes.push(format!(
+                    "relocate the index allocation in MFT {owner} to resolve the cross-link"
+                ));
+            }
+        }
+    }
+    plan.blocked.extend(trial.blocked);
+    for edit in trial.edits {
+        plan.add_edit(edit);
+    }
+    Ok(extra_claims)
+}
 
+fn plan_cross_link_claims(
+    volume: &mut Volume,
+    claims: &[std::ops::Range<u64>],
+    quarantine: bool,
+    ranges_by_claim: BTreeMap<(u64, u16), Vec<std::ops::Range<u64>>>,
+    plan: &mut Plan,
+) -> Result<Vec<std::ops::Range<u64>>> {
     // keep-first: the earlier claim keeps the clusters; the later claim's
     // overlapping ranges become sparse holes.
     // quarantine-copy: move the later claim's overlapping data to newly
@@ -1647,26 +1760,6 @@ fn plan_cross_links(
     let cluster_count = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
     let cluster_size = u64::from(volume.boot.cluster_size);
     let mut extra_claims: Vec<std::ops::Range<u64>> = Vec::new();
-
-    let mut ranges_by_claim: BTreeMap<(u64, u16), Vec<std::ops::Range<u64>>> = BTreeMap::new();
-    for finding in &report.all_findings {
-        if finding.kind != "cross_linked_clusters" {
-            continue;
-        }
-        let Some((start, end, claim_record, claim_attr)) = parse_cross_link_detail(&finding.detail)
-        else {
-            plan.block(
-                "cross_linked_clusters",
-                finding.record,
-                format!("unrecognized cross-link detail: {}", finding.detail),
-            );
-            continue;
-        };
-        ranges_by_claim
-            .entry((claim_record, claim_attr))
-            .or_default()
-            .push(start..end);
-    }
 
     let mut pending: Vec<PendingExtent> = Vec::new();
     let mut pending_index: BTreeMap<(u64, usize), usize> = BTreeMap::new();
@@ -1851,7 +1944,7 @@ fn plan_cross_links(
     for (index, extent) in pending.iter().enumerate() {
         by_owner.entry(extent.owner).or_default().push(index);
     }
-    for (owner, indices) in by_owner {
+    for (owner, mut indices) in by_owner {
         let record = match volume.file_record(owner) {
             Ok(record) => record,
             Err(error) => {
@@ -1867,6 +1960,7 @@ fn plan_cross_links(
         let original = volume.raw_record(owner)?;
         let mut decoded = record.bytes.clone();
         let mut owner_changed = false;
+        indices.sort_unstable_by_key(|&index| std::cmp::Reverse(pending[index].attr_offset));
         for index in indices {
             let extent = &pending[index];
             if extent.failed {
@@ -2005,7 +2099,7 @@ fn plan_cross_links(
             &original,
             &decoded,
             "cross-link",
-            &format!("replace conflicting runs with sparse holes in MFT {owner}"),
+            &format!("rewrite cross-linked runs in MFT {owner}"),
         ) {
             plan.add_edit(edit);
         }
@@ -2126,18 +2220,28 @@ fn push_run(runs: &mut Vec<DataRun>, run: DataRun) {
     runs.push(run);
 }
 
-fn parse_cross_link_detail(detail: &str) -> Option<(u64, u64, u64, u16)> {
+struct CrossLink {
+    range: std::ops::Range<u64>,
+    earlier: (u64, u16),
+    later: (u64, u16),
+}
+
+fn parse_cross_link_detail(detail: &str) -> Option<CrossLink> {
     let rest = detail.strip_prefix("clusters ")?;
     let (range, rest) = rest.split_once(" claimed by MFT ")?;
     let (start, end) = range.split_once("..")?;
     let start: u64 = start.parse().ok()?;
     let end: u64 = end.parse().ok()?;
-    let (_previous_record, rest) = rest.split_once(" attribute ")?;
-    let (_previous_attr, rest) = rest.split_once(" and MFT ")?;
+    let (previous_record, rest) = rest.split_once(" attribute ")?;
+    let (previous_attr, rest) = rest.split_once(" and MFT ")?;
     let (claim_record, rest) = rest.split_once(" attribute ")?;
     let claim_attr = rest.trim().parse().ok()?;
     let claim_record = claim_record.parse().ok()?;
-    Some((start, end, claim_record, claim_attr))
+    Some(CrossLink {
+        range: start..end,
+        earlier: (previous_record.parse().ok()?, previous_attr.parse().ok()?),
+        later: (claim_record, claim_attr),
+    })
 }
 
 fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {

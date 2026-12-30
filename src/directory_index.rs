@@ -21,7 +21,7 @@ use crate::parser::data_runs::decode_data_runs_strict;
 use crate::parser::error::{read_u16_le, read_u32_le, read_u64_le};
 
 const INDEX_ROOT: u32 = 0x90;
-const INDEX_ALLOCATION: u32 = 0xa0;
+pub(crate) const INDEX_ALLOCATION: u32 = 0xa0;
 const INDEX_NAME: &str = "$I30";
 const BITMAP_LIMIT: u64 = 16 * 1024 * 1024;
 

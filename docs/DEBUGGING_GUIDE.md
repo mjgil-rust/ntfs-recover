@@ -64,6 +64,10 @@ by a partially applied or blocked repair.
 
 Read-only structural dumps of specific MFT records, a directory's `$I30` tree
 and live key volume, and extension-record base checks. Add `--json` to capture.
+All three commands accept `--cache <path>`. The source must still be readable
+to validate the cache identity and fill missing ranges. `diag-record` includes
+each resident `$FILE_NAME` and its full parent reference, including the sequence
+number. It also reports these names for readable, unused MFT records.
 Typical use: pick one record from a finding (for example the MFT numbers in
 `blocked[]`), dump it, and compare with the planner's refusal detail.
 
@@ -105,7 +109,8 @@ test in `tests/` built with `tests/common` helpers that reproduces the shape;
 
 ## 4. Read cache (`--cache <file>`)
 
-`fsck` and `repair-all` accept a global `--cache <path>` flag. Every metadata
+`fsck`, `repair-all`, and the three diagnostics above accept the global
+`--cache <path>` flag. Every metadata
 read through `Volume::read_at` (`src/check_volume.rs`) is served from the cache
 when the byte range is covered, otherwise read from the source and appended.
 The cache is **not a backup** — it only holds bytes that were read.
