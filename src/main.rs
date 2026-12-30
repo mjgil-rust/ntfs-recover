@@ -200,6 +200,10 @@ enum Commands {
         /// Cross-link policy: report (default) or keep-first (sparsify later claim).
         #[arg(long, default_value = "report")]
         cross_link_policy: String,
+        /// Orphan parent policy: report (default) or detach (delete unreachable
+        /// records whose FILE_NAME has no provable live parent; use --backup).
+        #[arg(long, default_value = "report")]
+        orphan_policy: String,
         /// Bound the number of directory records planned in this run.
         #[arg(long)]
         max_records: Option<usize>,
@@ -450,6 +454,7 @@ fn main() -> Result<()> {
             allow_partial,
             release_unclaimed,
             cross_link_policy,
+            orphan_policy,
             max_records,
             max_edits,
             json,
@@ -466,6 +471,7 @@ fn main() -> Result<()> {
                     allow_partial,
                     release_unclaimed,
                     cross_link_policy,
+                    orphan_policy,
                     max_records,
                     max_edits,
                     json,

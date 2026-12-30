@@ -121,6 +121,13 @@ rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
     --cross-link-policy keep-first --release-unclaimed
 rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
     --cross-link-policy quarantine-copy
+
+# Explicitly detach orphaned directory links (live records whose $FILE_NAME
+# parent cannot be proven because the parent directory is deleted or reused).
+# This deletes the unreachable records, frees their MFT slots and clusters,
+# and makes the volume consistent; use --backup so it stays reversible.
+rust-ntfs-recover repair-all partition.img --execute --backup detach-backup.json \
+    --orphan-policy detach
 ```
 
 `fsck` and `repair-all` read the whole MFT and every directory index on each

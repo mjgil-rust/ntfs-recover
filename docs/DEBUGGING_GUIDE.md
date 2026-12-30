@@ -189,6 +189,14 @@ and the write:
 
 ## 5. Repair execution, backup, and restore
 
+- `--orphan-policy detach` handles `invalid_file_name_parent` links with no
+  provable live parent by detaching the affected records: live directory
+  subtrees reachable only through them and their extension records are
+  collected, their headers marked unused, their MFT bitmap bits cleared and
+  their non-resident runs freed in `$Bitmap`. It refuses if a record has any
+  valid parent link or a descendant is linked from a live directory. This is
+  destructive (use `--backup` to keep it reversible) and only runs when the
+  policy is requested explicitly; the default `report` policy blocks them.
 - `repair-all <src> --execute --output <img>` stages a full copy (source must be
   a regular file), applies edits, runs `fsck::inspect` on the staged file, and
   publishes only when clean.

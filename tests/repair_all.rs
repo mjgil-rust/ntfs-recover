@@ -609,3 +609,51 @@ fn repair_all_sets_empty_index_bitmap_from_root_children() {
     let clean = run(&["fsck", "--check", path(&fixed)]);
     assert!(clean.status.success(), "{}", text(&clean));
 }
+
+#[test]
+fn repair_all_orphan_detach_policy_detaches_unprovable_parent_records() {
+    let scratch = Scratch::new();
+    let input = scratch.join("orphan.img");
+    let fixed = scratch.join("orphan-fixed.img");
+    let mut image = common::volume_check_image_with_missing(&input, false, false, false, true);
+    let file_name = |record: usize| common::MFT + record * common::RECORD + 56 + 24;
+    // Point record 10's parent at a dead directory; its root index entry is
+    // absent (missing=true), so no live directory can prove a parent.
+    common::put64(&mut image, file_name(10), 9u64 | (1u64 << 48));
+    fs::write(&input, &image).unwrap();
+
+    let report = run(&["repair-all", path(&input), "--json"]);
+    let plan: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert!(
+        plan["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocked| blocked["kind"] == "invalid_file_name_parent"),
+        "{}",
+        text(&report)
+    );
+
+    let dry_detach = run(&["repair-all", path(&input), "--json", "--orphan-policy", "detach"]);
+    let detach_plan: serde_json::Value = serde_json::from_slice(&dry_detach.stdout).unwrap();
+    assert!(
+        detach_plan["phases"]["orphan-detach"]["edits"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{}",
+        text(&dry_detach)
+    );
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+        "--orphan-policy",
+        "detach",
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let clean = run(&["fsck", "--check", path(&fixed)]);
+    assert!(clean.status.success(), "{}", text(&clean));
+}
