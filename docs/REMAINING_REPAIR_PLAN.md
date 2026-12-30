@@ -1,5 +1,32 @@
 # Remaining 2TB repair plan
 
+## Checkpoint after v11 (2026-12-29 23:01–2026-12-30 00:17 EST)
+
+Backed-up live run (`check-ntfs-v11.KKKIlTfY/run-live.command`, work dir
+`~/ntfs-repair-backups/v11.zZ73rD36`, `--backup sectors.json`, fresh cache
+`reads.cache`): 4 edits applied, exit 2. Repair result
+(`v11.zZ73rD36/repair.json`):
+
+```
+applied_edits: 4
+remaining_finding_counts: {"invalid_file_name_parent": 138}
+blocked: 138 invalid_file_name_parent (no matching live parent)
+```
+
+All structural classes are now clean: `cross_linked_clusters`,
+`directory_index_unavailable`, `missing index entry`, `stale reference`,
+`index target has no matching name`, allocation/mirror/flags/log classes are
+all 0. The mount blocker was held through the run and the volume was
+remounted with ntfs-3g at `~/.mounty/2tb` at 00:17:20 EST.
+
+The only remaining findings are the 138 `invalid_file_name_parent` links whose
+parent records are the eight old/deleted/reused generations listed below
+(2 of the 138 children are themselves directories, so resolving those groups
+cascades into subtree placement). Finishing them needs an explicit policy
+decision — resurrect a deleted parent directory at a proven location, detach
+the orphan link, or move the affected files/subtrees to a recovery
+destination — because no live directory index proves a parent for them.
+
 ## Checkpoint after v10
 
 `repair-exec-2tb-v10.json` records 151 applied edits and three remaining
