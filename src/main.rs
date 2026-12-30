@@ -84,6 +84,10 @@ enum Commands {
         /// Print findings and counts as JSON.
         #[arg(long)]
         json: bool,
+        /// Also compare the backup boot sector with the primary boot sector.
+        /// Windows chkdsk ignores this mismatch; opt in for ntfs-3g-style checks.
+        #[arg(long)]
+        check_backup_boot: bool,
     },
 
     /// Mark clusters with verified owners allocated in a new image.
@@ -213,6 +217,10 @@ enum Commands {
         /// Print the plan/result as JSON.
         #[arg(long)]
         json: bool,
+        /// Also check and repair the backup boot sector against the primary
+        /// (Windows chkdsk ignores this mismatch; opt in for ntfs-3g-style repair).
+        #[arg(long)]
+        check_backup_boot: bool,
     },
 
     /// Dump structural facts about individual MFT records without writing.
@@ -384,8 +392,10 @@ fn main() -> Result<()> {
             source,
             check: _,
             json,
+            check_backup_boot,
         } => {
-            let report = fsck::check_with_cache(&source, cli.cache.as_deref())?;
+            let report =
+                fsck::check_with_options(&source, cli.cache.as_deref(), check_backup_boot)?;
             report.print(json)?;
             if report.has_findings() {
                 std::process::exit(2);
@@ -458,6 +468,7 @@ fn main() -> Result<()> {
             max_records,
             max_edits,
             json,
+            check_backup_boot,
         } => {
             let clean = repair_all::run(
                 &source,
@@ -476,6 +487,7 @@ fn main() -> Result<()> {
                     max_edits,
                     json,
                     cache: cli.cache.clone(),
+                    check_backup_boot,
                 },
             )?;
             if !clean {

@@ -744,3 +744,97 @@ fn repair_all_rejects_unknown_orphan_policy() {
     );
     assert_eq!(fs::read(&input).unwrap(), original);
 }
+
+#[test]
+fn repair_all_backup_boot_sector_repair_is_opt_in() {
+    let scratch = Scratch::new();
+    let input = scratch.join("backup-boot.img");
+    let fixed = scratch.join("backup-boot-fixed.img");
+    let clean = common::volume_check_image(&input, false, false, false);
+    common::corrupt_backup_boot_sector(&input);
+    let damaged = fs::read(&input).unwrap();
+
+    // Without the flag repair-all behaves as for Windows: no backup-boot phase.
+    let default = run(&["repair-all", path(&input), "--json"]);
+    assert!(default.status.success(), "{}", text(&default));
+    let default_plan: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(default_plan["planned_edits"], 0, "{default_plan:#}");
+    assert!(
+        default_plan["phases"].get("boot-backup").is_none(),
+        "{default_plan:#}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let dry = run(&[
+        "repair-all",
+        path(&input),
+        "--check-backup-boot",
+        "--json",
+    ]);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(plan["phases"]["boot-backup"]["edits"], 1, "{plan:#}");
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--check-backup-boot",
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    assert_eq!(fs::read(&fixed).unwrap(), clean);
+    let check = run(&["fsck", "--check", path(&fixed), "--check-backup-boot"]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_blocks_unavailable_backup_boot_sector_only_when_opted_in() {
+    let scratch = Scratch::new();
+    let input = scratch.join("backup-outside.img");
+    let fixed = scratch.join("backup-outside-fixed.img");
+    let mut disk = common::volume_check_image(&input, false, false, false);
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    disk.truncate(total * sector);
+    fs::write(&input, &disk).unwrap();
+    let damaged = fs::read(&input).unwrap();
+
+    let default = run(&["repair-all", path(&input), "--json"]);
+    assert!(default.status.success(), "{}", text(&default));
+    let default_plan: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(default_plan["planned_edits"], 0, "{default_plan:#}");
+
+    let dry = run(&[
+        "repair-all",
+        path(&input),
+        "--check-backup-boot",
+        "--json",
+    ]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        plan["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocked| blocked["kind"] == "backup_boot_sector_mismatch"),
+        "{plan:#}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--check-backup-boot",
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(!execute.status.success(), "{}", text(&execute));
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}

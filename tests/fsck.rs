@@ -52,6 +52,23 @@ fn checks_dirty_volume_both_bitmap_directions_and_cross_links() {
     assert_eq!(fs::read(&source).unwrap(), original);
 }
 
+fn check_with_flags(path: &Path, expected_status: i32, extra: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-ntfs-recover"))
+        .args(["fsck", "--check", "--json"])
+        .args(extra)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected_status),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 fn has(report: &Value, kind: &str) -> bool {
     report["findings"]
         .as_array()
@@ -605,4 +622,50 @@ fn corrupt_upcase_table_falls_back_without_ignoring_invalid_input() {
     let report = check(&source, 0);
     assert_eq!(report["findings"], serde_json::json!([]));
     assert_eq!(fs::read(&source).unwrap(), disk);
+}
+
+#[test]
+fn backup_boot_sector_check_is_opt_in() {
+    let scratch = Scratch::new();
+    let source = scratch.join("backup-opt-in.img");
+    volume_check_image(&source, false, false, false);
+    common::corrupt_backup_boot_sector(&source);
+    let original = fs::read(&source).unwrap();
+
+    // Default checker stays Windows-compatible: backup mismatch is ignored.
+    let default = check(&source, 0);
+    assert!(!has(&default, "backup_boot_sector_mismatch"), "{default:#}");
+    assert_eq!(fs::read(&source).unwrap(), original);
+
+    // Explicit opt-in reports the finding without writing.
+    let opt_in = check_with_flags(&source, 2, &["--check-backup-boot"]);
+    assert!(has(&opt_in, "backup_boot_sector_mismatch"), "{opt_in:#}");
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn backup_boot_sector_check_accepts_matching_sector() {
+    let scratch = Scratch::new();
+    let source = scratch.join("backup-matching.img");
+    volume_check_image(&source, false, false, false);
+    let report = check_with_flags(&source, 0, &["--check-backup-boot"]);
+    assert!(!has(&report, "backup_boot_sector_mismatch"), "{report:#}");
+}
+
+#[test]
+fn backup_boot_sector_check_is_opt_in_for_unavailable_sector() {
+    let scratch = Scratch::new();
+    let source = scratch.join("backup-missing.img");
+    let mut disk = volume_check_image(&source, false, false, false);
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    disk.truncate(total * sector);
+    fs::write(&source, &disk).unwrap();
+    let original = fs::read(&source).unwrap();
+
+    let default = check(&source, 0);
+    assert!(!has(&default, "backup_boot_sector_mismatch"), "{default:#}");
+    let opt_in = check_with_flags(&source, 2, &["--check-backup-boot"]);
+    assert!(has(&opt_in, "backup_boot_sector_mismatch"), "{opt_in:#}");
+    assert_eq!(fs::read(&source).unwrap(), original);
 }

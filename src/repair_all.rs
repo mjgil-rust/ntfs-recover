@@ -64,6 +64,7 @@ pub(crate) struct Options {
     pub max_edits: Option<usize>,
     pub json: bool,
     pub cache: Option<PathBuf>,
+    pub check_backup_boot: bool,
 }
 
 #[derive(Default)]
@@ -175,7 +176,7 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
     if let Some(error) = volume.allocation_issue() {
         bail!("cannot repair without a valid MFT allocation bitmap: {error:#}");
     }
-    let (mut report, mut claims) = fsck::inspect(&mut volume)?;
+    let (mut report, mut claims) = fsck::inspect_with(&mut volume, opts.check_backup_boot)?;
 
     let replay_action = crate::journal_repair::replay_action(
         report.logfile.state,
@@ -199,7 +200,7 @@ pub(crate) fn run(source: &Path, opts: &Options) -> Result<bool> {
             crate::journal_repair::replay_in_place(source)?;
             held_claim = in_place_claim(source, opts)?;
             volume = Volume::open(open_source(source)?, false)?;
-            (report, claims) = fsck::inspect(&mut volume)?;
+            (report, claims) = fsck::inspect_with(&mut volume, opts.check_backup_boot)?;
         } else {
             return execute_image_with_replay(source, opts.output.as_ref().unwrap(), opts);
         }
@@ -242,6 +243,7 @@ fn build_plan(
         plan_directory_indexes(volume, report, opts, &mut plan)?;
         plan_mft_allocation(volume, report, opts, &mut plan)?;
         plan_dirty_flag(volume, report, &mut plan)?;
+        plan_boot_backup(volume, report, &mut plan)?;
         let extra_claims = plan_cross_links(volume, report, opts, claims, &mut plan)?;
         plan_cluster_bitmap(volume, report, claims, &extra_claims, opts, &mut plan)?;
         plan_unhandled(report, opts, &mut plan);
@@ -297,12 +299,12 @@ fn finish_plan(
     }
     if let Some(output) = &opts.output {
         execute_image_copy(source, output, plan, opts)?;
-        let after = fsck::check(output)?;
+        let after = fsck::check_with_options(output, None, opts.check_backup_boot)?;
         report_result(output, &after, plan, opts)?;
         return Ok(!after.has_findings());
     }
     execute_in_place(source, plan, opts, held_claim)?;
-    let after = fsck::check_with_cache(source, opts.cache.as_deref())?;
+    let after = fsck::check_with_options(source, opts.cache.as_deref(), opts.check_backup_boot)?;
     report_result(source, &after, plan, opts)?;
     Ok(!after.has_findings())
 }
@@ -313,7 +315,7 @@ fn execute_image_with_replay(source: &Path, output: &Path, opts: &Options) -> Re
     drop(copy);
     crate::journal_repair::replay_file(&temporary.0)?;
     let mut volume = Volume::open(open_source(&temporary.0)?, false)?;
-    let (report, claims) = fsck::inspect(&mut volume)?;
+    let (report, claims) = fsck::inspect_with(&mut volume, opts.check_backup_boot)?;
     let plan = build_plan(&temporary.0, &mut volume, &report, &claims, opts)?;
     if !plan.blocked.is_empty() && !opts.allow_partial {
         bail!(
@@ -340,7 +342,7 @@ fn execute_image_with_replay(source: &Path, output: &Path, opts: &Options) -> Re
     }
     file.sync_all()?;
     let mut verified = Volume::open(file.try_clone()?, false)?;
-    let (after_check, _) = fsck::inspect(&mut verified)?;
+    let (after_check, _) = fsck::inspect_with(&mut verified, opts.check_backup_boot)?;
     if after_check.has_findings() {
         print_plan(source, &after_check, &plan, opts)?;
         after_check.print(false)?;
@@ -358,7 +360,7 @@ fn execute_image_with_replay(source: &Path, output: &Path, opts: &Options) -> Re
         )?;
     }
     image_repair::publish(&temporary, output)?;
-    let after = fsck::check(output)?;
+    let after = fsck::check_with_options(output, None, opts.check_backup_boot)?;
     report_result(output, &after, &plan, opts)?;
     Ok(!after.has_findings())
 }
@@ -1686,6 +1688,46 @@ fn plan_mft_allocation(
     Ok(())
 }
 
+fn plan_boot_backup(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
+    if !report
+        .finding_counts
+        .contains_key("backup_boot_sector_mismatch")
+    {
+        return Ok(());
+    }
+    let sector = usize::from(volume.boot.bytes_per_sector);
+    let offset = volume
+        .boot
+        .total_sectors
+        .checked_mul(u64::from(volume.boot.bytes_per_sector))
+        .context("backup boot sector offset overflow")?;
+    if offset
+        .checked_add(sector as u64)
+        .is_none_or(|end| end > volume.size())
+    {
+        plan.block(
+            "backup_boot_sector_mismatch",
+            None,
+            "backup boot sector lies outside the source",
+        );
+        return Ok(());
+    }
+    let mut primary = vec![0; sector];
+    let mut backup = vec![0; sector];
+    volume.read_raw_at(0, &mut primary)?;
+    volume.read_raw_at(offset, &mut backup)?;
+    if primary != backup {
+        plan.add_edit(SectorEdit::new(
+            offset,
+            backup,
+            primary,
+            "boot-backup",
+            "copy the primary boot sector to the backup boot sector",
+        ));
+    }
+    Ok(())
+}
+
 fn plan_dirty_flag(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
     if report.dirty != Some(true) {
         return Ok(());
@@ -2514,6 +2556,7 @@ fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {
     let handled = [
         "directory_index_unavailable",
         "unordered_index_entry",
+        "backup_boot_sector_mismatch",
         "missing index entry",
         "duplicate index entry",
         "invalid index reference",
@@ -2717,7 +2760,7 @@ fn execute_image_copy(source: &Path, output: &Path, plan: &Plan, opts: &Options)
     copy.sync_all()?;
     // Verify before publishing; stage a reopen of the temporary copy.
     let mut verified = Volume::open(copy.try_clone()?, false)?;
-    let (after_check, _) = fsck::inspect(&mut verified)?;
+    let (after_check, _) = fsck::inspect_with(&mut verified, opts.check_backup_boot)?;
     if after_check.has_findings() {
         print_plan(source, &after_check, plan, opts)?;
         after_check.print(false)?;

@@ -3,7 +3,7 @@
 
 Builds mutated copies of a Windows-created NTFS fixture for each restriction
 introduced from ntfs-3g verification (boot/geometry encodings, MFT mirror
-placement, unordered attributes, unordered index entries)
+placement, opt-in backup boot sector, unordered attributes, unordered index entries)
 and checks two things:
 
   1. our binary rejects/reports the input (tool expectations), and
@@ -109,6 +109,25 @@ def mutate_mirror(kind: str):
         patch_boot_bytes(path, [(0x38, struct.pack("<Q", value))])
 
     return apply
+
+
+def mutate_backup_corrupt(path: Path):
+    data = bytearray(path.read_bytes())
+    boot = faults.Boot(data)
+    offset = boot.total_sectors * boot.bytes_per_sector
+    if offset >= len(data):
+        raise MutationError("backup boot sector outside image")
+    data[offset] ^= 0xFF
+    path.write_bytes(data)
+
+
+def mutate_backup_truncated(path: Path):
+    data = bytearray(path.read_bytes())
+    boot = faults.Boot(data)
+    offset = boot.total_sectors * boot.bytes_per_sector
+    if offset >= len(data):
+        raise MutationError("backup boot sector outside image")
+    path.write_bytes(data[:offset])
 
 
 def find_record_with_name(volume: faults.Volume, name: str):
@@ -323,6 +342,28 @@ def build_cases():
         )
     cases.append(
         {
+            "name": "backup-boot-corrupt",
+            "category": "backup_boot_opt_in",
+            "description": "flip a byte in the backup boot sector (opt-in flag)",
+            "mutate": mutate_backup_corrupt,
+            "tool_args": ["--check-backup-boot"],
+            "tool_exit": 2,
+            "tool_findings": ["backup_boot_sector_mismatch"],
+        }
+    )
+    cases.append(
+        {
+            "name": "backup-boot-truncated",
+            "category": "backup_boot_opt_in",
+            "description": "truncate the image at the backup boot sector (opt-in flag)",
+            "mutate": mutate_backup_truncated,
+            "tool_args": ["--check-backup-boot"],
+            "tool_exit": 2,
+            "tool_findings": ["backup_boot_sector_mismatch"],
+        }
+    )
+    cases.append(
+        {
             "name": "unordered-mft-attributes",
             "category": "attribute_order",
             "description": "swap the first two attributes of a Windows file record",
@@ -354,7 +395,16 @@ def run_command(command: list[str], timeout: int = 600):
 
 
 def check_tool(binary: Path, image: Path, case: dict):
-    result = run_command([str(binary), "fsck", "--check", "--json", str(image)])
+    result = run_command(
+        [
+            str(binary),
+            "fsck",
+            "--check",
+            "--json",
+            *case.get("tool_args", []),
+            str(image),
+        ]
+    )
     findings = []
     try:
         report = json.loads(result.stdout)

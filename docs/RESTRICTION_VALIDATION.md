@@ -25,15 +25,20 @@ mount/check the volume, reports it RAW, or corrects it with `chkdsk`.
 | Unordered MFT attributes | swap first two attributes on a Windows file record | `unordered_mft_attributes` | `chkdsk` corrected the volume (exit 1), files intact |
 | Unordered `$I30` index entries | reverse keys in a Windows-created multi-block directory leaf | `unordered_index_entry` | `chkdsk` corrected the volume (exit 1), files intact |
 
+The backup boot sector cases (`backup-boot-corrupt`, `backup-boot-truncated`,
+run with `--check-backup-boot`) are rejected by our opt-in check but tolerated
+by Windows, as described below.
+
 These align with the unit/integration tests added in
 `tests/geometry.rs`, `src/parser/boot_sector.rs`, `src/parser/attribute_list.rs`,
 `tests/fsck.rs`, and `tests/repair_all.rs`.
 
-### Backed out: backup boot sector check
+### Optional: backup boot sector check (`--check-backup-boot`)
 
-The `backup_boot_sector_mismatch` finding and `boot-backup` repair phase were
-removed from `fsck` and `repair-all` (along with their tests and the
-restriction-validation cases) after Windows testing showed:
+The backup boot sector check/repair is **off by default** and enabled by the
+opt-in `--check-backup-boot` flag on `fsck` and `repair-all`. When enabled,
+`fsck` reports `backup_boot_sector_mismatch` and `repair-all` plans/executes
+the `boot-backup` phase. Why it is not default:
 
 - corrupting the last sector (backup boot sector) on a Windows-created volume:
   `chkdsk` exit 0, "found no problems", all 70 golden files read and hashed;
@@ -41,8 +46,9 @@ restriction-validation cases) after Windows testing showed:
 
 Windows does not treat backup boot sector mismatch as a volume error for a
 mounted NTFS volume, so this is ntfs-3g strictness rather than a
-Windows-verified rule. Fixtures still write a matching backup boot sector
-where they construct one, but the checker does not require it.
+Windows-verified rule. The opt-in cases are still included in the Windows
+restriction report and are recorded as `windows_tolerated`. Fixtures continue
+to write a matching backup boot sector where they construct one.
 
 ## Remaining issues and untested negative cases
 

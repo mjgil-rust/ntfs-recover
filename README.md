@@ -87,7 +87,9 @@ and inspects the `$LogFile` restart pages independently of the volume dirty
 flag. A volume marked dirty, a journal of uncertain state, or incomplete
 ownership data prevents a verdict on allocated clusters with no known owner.
 Use `allocation_comparison_complete` in the JSON report to see whether that
-check ran. Findings include totals and up to 32 examples per kind.
+check ran. Findings include totals and up to 32 examples per kind. Pass
+`--check-backup-boot` to also compare the backup boot sector with the primary
+boot sector (Windows `chkdsk` ignores that mismatch, so it is opt-in).
 
 Exit status 0 means the checks passed, 2 means the check reported findings or
 unverifiable metadata, and 1 means it could not open or scan the volume. This
@@ -146,6 +148,7 @@ rust-ntfs-recover repair-all partition.img --cache reads.cache --json
 
 `repair-all` plans and executes safe metadata phases in order:
 
+- backup boot sector synchronization from the primary boot sector (only with `--check-backup-boot`; Windows `chkdsk` ignores this mismatch)
 - `$MFTMirr` synchronization with primary MFT records
 - invalid MFT extension base-reference repair (when one live base is proven)
 - `FILE_NAME` parent sequence/reference repair (when the parent directory is proven)

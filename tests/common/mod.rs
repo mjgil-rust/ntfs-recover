@@ -186,6 +186,17 @@ pub fn swap_first_two_attributes(path: &Path, number: usize) {
     fs::write(path, disk).unwrap();
 }
 
+#[allow(dead_code)]
+pub fn corrupt_backup_boot_sector(path: &Path) -> usize {
+    let mut disk = fs::read(path).unwrap();
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    let offset = total * sector;
+    disk[offset] ^= 0xff;
+    fs::write(path, &disk).unwrap();
+    offset
+}
+
 fn record(disk: &mut [u8], number: usize, seq: u16, flags: u16, attrs: &[Vec<u8>]) {
     let offset = MFT + number * RECORD;
     let buf = &mut disk[offset..offset + RECORD];

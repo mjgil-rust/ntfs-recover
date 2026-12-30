@@ -1129,6 +1129,16 @@ impl Volume {
         self.upcase.as_deref()
     }
 
+    /// Read source bytes directly, bypassing the persistent read cache and overlays.
+    pub(crate) fn read_raw_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .context("disk offset overflow")?;
+        ensure!(end <= self.bytes, "disk read outside the partition");
+        read_source_at(&mut self.file, self.device_block, self.bytes, offset, bytes)?;
+        Ok(())
+    }
+
     pub(crate) fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
         let end = offset
             .checked_add(bytes.len() as u64)

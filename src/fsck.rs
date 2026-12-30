@@ -104,15 +104,26 @@ struct Claim {
 }
 
 pub fn check(path: &Path) -> Result<Report> {
-    check_with_cache(path, None)
+    check_with_options(path, None, false)
 }
 
-pub fn check_with_cache(path: &Path, cache: Option<&Path>) -> Result<Report> {
+pub fn check_with_options(
+    path: &Path,
+    cache: Option<&Path>,
+    check_backup_boot: bool,
+) -> Result<Report> {
     let mut volume = Volume::open_cached(open_source(path)?, true, cache)?;
-    Ok(inspect(&mut volume)?.0)
+    Ok(inspect_with(&mut volume, check_backup_boot)?.0)
 }
 
 pub(crate) fn inspect(volume: &mut Volume) -> Result<(Report, Vec<Range<u64>>)> {
+    inspect_with(volume, false)
+}
+
+pub(crate) fn inspect_with(
+    volume: &mut Volume,
+    check_backup_boot: bool,
+) -> Result<(Report, Vec<Range<u64>>)> {
     let clusters = volume.boot.total_sectors / u64::from(volume.boot.sectors_per_cluster);
     let flags = read_volume_flags(volume);
     let logfile = fsck_log::inspect(volume);
@@ -160,6 +171,9 @@ pub(crate) fn inspect(volume: &mut Volume) -> Result<(Report, Vec<Range<u64>>)> 
     }
     if let Err(error) = check_mirror(volume, &mut report) {
         report.note("mft_mirror_unavailable", Some(1), || format!("{error:#}"));
+    }
+    if check_backup_boot {
+        check_boot_backup(volume, &mut report);
     }
 
     let mut claims = Vec::new();
@@ -418,6 +432,37 @@ pub(crate) fn read_volume_flags(volume: &mut Volume) -> Result<u16> {
         .named(VOLUME_INFORMATION, "")?
         .context("$VOLUME_INFORMATION missing")?;
     Ok(read_u16_le(record.resident(info)?, 10)?)
+}
+
+fn check_boot_backup(volume: &mut Volume, report: &mut Report) {
+    let sector = usize::from(volume.boot.bytes_per_sector);
+    let offset = match volume
+        .boot
+        .total_sectors
+        .checked_mul(u64::from(volume.boot.bytes_per_sector))
+    {
+        Some(offset) => offset,
+        None => {
+            report.note("backup_boot_sector_mismatch", None, || {
+                "backup boot sector offset overflow".into()
+            });
+            return;
+        }
+    };
+    let mut primary = vec![0; sector];
+    let mut backup = vec![0; sector];
+    let read = volume
+        .read_raw_at(0, &mut primary)
+        .and_then(|_| volume.read_raw_at(offset, &mut backup));
+    match read {
+        Ok(()) if primary == backup => {}
+        Ok(()) => report.note("backup_boot_sector_mismatch", None, || {
+            format!("backup boot sector at byte offset {offset:#x} differs from the primary")
+        }),
+        Err(error) => report.note("backup_boot_sector_mismatch", None, || {
+            format!("backup boot sector at byte offset {offset:#x} unavailable: {error:#}")
+        }),
+    }
 }
 
 fn check_mirror(volume: &mut Volume, report: &mut Report) -> Result<()> {
