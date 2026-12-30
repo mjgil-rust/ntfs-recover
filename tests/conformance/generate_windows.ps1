@@ -58,6 +58,13 @@ detach vdisk
     }
 }
 
+
+function Dismount-Vhd {
+    param([string]$Path, [string]$Tag)
+    try { Dismount-DiskImage -ImagePath $Path -ErrorAction Stop | Out-Null } catch { }
+    Detach-Vhd -Path $Path -Tag $Tag
+}
+
 function Get-FreeLetter {
     $used = @()
     foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
@@ -141,13 +148,23 @@ assign letter=$letter
     # Flush and detach cleanly.
     & fsutil.exe flushvolume "${letter}:" | Out-Null
     try { Write-VolumeCache -DriveLetter $letter -ErrorAction SilentlyContinue } catch { }
-    Detach-Vhd -Path $vhd -Tag "detach"
+    Dismount-Vhd -Path $vhd -Tag "detach"
     $attached = $false
     Start-Sleep -Seconds 1
 
     # Extract the raw partition region from the fixed VHD.
     $imagePath = Join-Path $OutDir "$Name.img"
-    $vhdStream = [System.IO.File]::OpenRead($vhd)
+    $vhdStream = $null
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        try {
+            $vhdStream = [System.IO.File]::OpenRead($vhd)
+            break
+        }
+        catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($null -eq $vhdStream) { throw "VHD file remained locked after detach: $vhd" }
     try {
         $mbr = New-Object byte[] 512
         [void]$vhdStream.Read($mbr, 0, 512)
@@ -200,7 +217,7 @@ assign letter=$letter
 }
 finally {
     if ($attached) {
-        try { Detach-Vhd -Path $vhd -Tag "detach-finally" } catch { }
+        try { Dismount-Vhd -Path $vhd -Tag "detach-finally" } catch { }
     }
     try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch { }
 }

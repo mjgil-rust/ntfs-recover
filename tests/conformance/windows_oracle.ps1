@@ -75,6 +75,13 @@ detach vdisk
     }
 }
 
+
+function Dismount-Vhd {
+    param([string]$Path, [string]$Tag)
+    try { Dismount-DiskImage -ImagePath $Path -ErrorAction Stop | Out-Null } catch { }
+    Detach-Vhd -Path $Path -Tag $Tag
+}
+
 function Get-FreeLetter {
     $used = @()
     foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
@@ -140,6 +147,12 @@ assign letter=$letter
     Start-Sleep -Seconds 1
 
     $drive = "${letter}:"
+    $ready = $false
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if ([System.IO.Directory]::Exists("$drive\")) { $ready = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $ready) { throw "attached volume $drive did not become available" }
     $chkOut = Join-Path $work "chkdsk.out"
     $chkErr = Join-Path $work "chkdsk.err"
     $chk = Start-Process -FilePath "$env:SystemRoot\System32\chkdsk.exe" `
@@ -213,10 +226,10 @@ catch {
 }
 finally {
     if ($attached) {
-        try { Detach-Vhd -Path $vhd -Tag "detach" }
+        try { Dismount-Vhd -Path $vhd -Tag "detach" }
         catch {
             Start-Sleep -Seconds 2
-            try { Detach-Vhd -Path $vhd -Tag "detach2" } catch { }
+            try { Dismount-Vhd -Path $vhd -Tag "detach2" } catch { }
         }
     }
     Save-Result

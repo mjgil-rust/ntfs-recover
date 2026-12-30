@@ -187,6 +187,9 @@ impl Backup {
         let mut file = options.open(path).context("create backup")?;
         serde_json::to_writer(&mut file, self).context("write recovery backup")?;
         file.sync_all().context("sync recovery backup")?;
+        // Opening a directory as a File is supported on Unix but fails with
+        // ERROR_ACCESS_DENIED on Windows; directory fsync is also Unix-only.
+        #[cfg(unix)]
         File::open(parent)?
             .sync_all()
             .context("sync recovery backup directory")?;

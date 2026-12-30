@@ -1133,14 +1133,18 @@ pub(crate) fn read_source_at(
         .context("disk offset overflow")?;
     ensure!(end <= size, "disk read outside the partition");
     if offset.is_multiple_of(block) && end.is_multiple_of(block) {
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(bytes)?;
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seek source to offset {offset}"))?;
+        file.read_exact(bytes)
+            .with_context(|| format!("read {} bytes at offset {offset}", bytes.len()))?;
     } else {
         let start = offset / block * block;
         let rounded_end = end.div_ceil(block) * block;
         let mut buffer = vec![0; (rounded_end - start) as usize];
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buffer)?;
+        file.seek(SeekFrom::Start(start))
+            .with_context(|| format!("seek source to aligned offset {start}"))?;
+        file.read_exact(&mut buffer)
+            .with_context(|| format!("read {} aligned bytes at offset {start}", buffer.len()))?;
         let prefix = (offset - start) as usize;
         bytes.copy_from_slice(&buffer[prefix..prefix + bytes.len()]);
     }
