@@ -44,7 +44,7 @@ FAULT_SCENARIOS = {
         "findings": ["mft_mirror_mismatch"],
         "repair": True,
         "flags": [],
-        "windows_damaged_rejects": True,
+        "windows_damaged_rejects": False,
         "linux_damaged_rejects": True,
         "requirements": ["R-MFT-004", "R-SAFE-002", "R-ORACLE-001"],
     },
@@ -268,8 +268,15 @@ class Runner:
                 "chkdsk_tail": (evidence.get("chkdsk_output") or "")[-500:],
             }
             return ok, detail
-        ok = evidence.get("chkdsk_exit") != 0
-        return ok, {"chkdsk_exit": evidence.get("chkdsk_exit"), "expect": "nonzero"}
+        # A dirty-only volume is repaired by chkdsk without a nonzero exit;
+        # fsutil dirty query is the Windows-visible evidence for that fault.
+        ok = evidence.get("chkdsk_exit") != 0 or bool(evidence.get("dirty_before"))
+        return ok, {
+            "chkdsk_exit": evidence.get("chkdsk_exit"),
+            "dirty_before": evidence.get("dirty_before"),
+            "chkdsk_tail": (evidence.get("chkdsk_output") or "")[-400:],
+            "expect": "nonzero exit or dirty flag visible to Windows",
+        }
 
     def verify_oracle(self, image: Path, manifest: dict, expect_clean: bool, work: Path):
         if self.oracle == "none":

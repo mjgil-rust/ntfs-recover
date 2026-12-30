@@ -15,7 +15,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Image,
     [Parameter(Mandatory = $true)][string]$Manifest,
     [Parameter(Mandatory = $true)][string]$OutJson,
-    [int]$SizeMB = 0
+    [int]$SizeMB = 0,
+    [switch]$ExpectClean
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,6 +24,7 @@ $result = [ordered]@{
     image         = $Image
     chkdsk_exit   = $null
     chkdsk_output = ""
+    dirty_before  = $false
     files_ok      = $false
     streams_ok    = $true
     checked       = 0
@@ -170,6 +172,12 @@ assign letter=$letter
         $result.chkdsk_output = "volume $drive did not become available after attach (damaged image rejected by mount)"
         return
     }
+    try {
+        $dirtyText = (& "$env:SystemRoot\System32\fsutil.exe" dirty query "$drive" 2>&1 | Out-String)
+        $result.dirty_before = [bool]($dirtyText -match '(?i)\bis Dirty\b')
+    }
+    catch { $result.dirty_before = $false }
+
     $chkOut = Join-Path $work "chkdsk.out"
     $chkErr = Join-Path $work "chkdsk.err"
     $chk = Start-Process -FilePath "$env:SystemRoot\System32\chkdsk.exe" `

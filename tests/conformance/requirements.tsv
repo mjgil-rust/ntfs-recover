@@ -26,5 +26,5 @@ R-SAFE-004	safety	An unrepairable or blocked finding makes repair-all refuse wit
 R-DATA-001	data	Every golden regular file survives check, repair, and extraction with an identical SHA-256	Extractor hashes + Windows Get-FileHash + Linux ntfscat	all OSes	clean_extract, repaired extract
 R-ORACLE-001	oracle	Every repaired 512-byte-sector volume passes Windows chkdsk /F with exit code 0 and mounts in Windows	Windows chkdsk + PowerShell readback	Windows runner	all repaired fixtures
 R-ORACLE-002	oracle	Every repaired volume passes ntfsfix -n and independent ntfs-3g reads of all golden files	ntfs-3g oracle	Linux runner	all repaired fixtures
-R-ORACLE-003	oracle	Damaged inputs are rejected by Windows chkdsk before repair (proving the fault is real)	Windows chkdsk	Windows runner	damaged oracle scenarios
+R-ORACLE-003	oracle	Damaged inputs are rejected or flagged by Windows (chkdsk nonzero for bitmap/fixup faults, fsutil dirty query for dirty) before repair	Windows chkdsk + fsutil	Windows runner	damaged oracle scenarios
 R-ORACLE-004	oracle	Linux ntfsfix -n detects $MFTMirr corruption and rejects it before repair	ntfsfix -n	Linux runner	stale_mirror_damaged_oracle

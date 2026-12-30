@@ -98,9 +98,11 @@ For each fault the runner asserts:
 1. **Detection** (`<fault>_detect`): `fsck --check --json` exits `2`, contains
    the expected finding kind(s), and leaves the damaged image byte-identical.
 2. **Damaged oracle** (`<fault>_damaged_oracle`, where the platform oracle has
-   coverage): Windows `chkdsk` reports a non-clean exit; Linux `ntfsfix -n`
-   detects `stale_mirror` (documented coverage gap: `ntfsfix` does not check
-   fixups or `$Bitmap`).
+   coverage): Windows `chkdsk` reports a non-clean exit for bitmap and fixup
+   faults; for a dirty-only volume Windows instead exposes the flag through
+   `fsutil dirty query` before `chkdsk` repairs it; Windows `chkdsk` ignores a
+   stale `$MFTMirr`, so mirror rejection is asserted with Linux `ntfsfix -n`
+   (documented coverage gaps: `ntfsfix` does not check fixups or `$Bitmap`).
 3. **Repair** (`<fault>_repair`): `repair-all --execute --output` exits `0`,
    writes the output, leaves the damaged source untouched.
 4. **Recheck** (`<fault>_repaired_fsck`): repaired image exits `0` with zero
@@ -203,8 +205,16 @@ python tests/conformance/run.py --binary target/release/rust-ntfs-recover.exe `
   cross-links, `$I30` leaf corruption, `$ATTRIBUTE_LIST` breakage, index bitmap
   drift, and pending `$LogFile` states using the same `inject` interface.
 - `ntfsfix -n` does not validate fixups or bitmap ownership, so Linux
-  pre-repair rejection is only asserted for `stale_mirror`. Post-repair
-  validation uses `ntfsfix` plus per-file `ntfscat` hashes.
+  pre-repair rejection is only asserted for `stale_mirror`. Windows `chkdsk`
+  repairs a dirty-only volume without a nonzero exit and ignores `$MFTMirr`,
+  so the dirty fault is proven through `fsutil dirty query` and the mirror
+  fault is proven through Linux `ntfsfix`. Post-repair validation uses
+  `ntfsfix` plus per-file `ntfscat` hashes, and `chkdsk` plus mounted-volume
+  hashes on Windows.
+- `$MFTMirr` conformance follows Windows and NTFS-3G: only the first four
+  mirror records are compared and synchronised. On cluster sizes above four
+  records Windows leaves the rest of the one-cluster mirror stream at its
+  format-time contents, so comparing records 4..N produces false findings.
 - macOS has no stock NTFS consistency checker; the macOS job proves the tool's
   portability and data preservation against the same fixtures, not an external
   oracle. A future optional step can install a third-party `ntfs-3g-mac` build.
