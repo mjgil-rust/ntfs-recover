@@ -161,7 +161,6 @@ pub(crate) fn inspect(volume: &mut Volume) -> Result<(Report, Vec<Range<u64>>)> 
     if let Err(error) = check_mirror(volume, &mut report) {
         report.note("mft_mirror_unavailable", Some(1), || format!("{error:#}"));
     }
-    check_boot_backup(volume, &mut report);
 
     let mut claims = Vec::new();
     let mut directories = BTreeMap::new();
@@ -419,37 +418,6 @@ pub(crate) fn read_volume_flags(volume: &mut Volume) -> Result<u16> {
         .named(VOLUME_INFORMATION, "")?
         .context("$VOLUME_INFORMATION missing")?;
     Ok(read_u16_le(record.resident(info)?, 10)?)
-}
-
-fn check_boot_backup(volume: &mut Volume, report: &mut Report) {
-    let sector = usize::from(volume.boot.bytes_per_sector);
-    let offset = match volume
-        .boot
-        .total_sectors
-        .checked_mul(u64::from(volume.boot.bytes_per_sector))
-    {
-        Some(offset) => offset,
-        None => {
-            report.note("backup_boot_sector_mismatch", None, || {
-                "backup boot sector offset overflow".into()
-            });
-            return;
-        }
-    };
-    let mut primary = vec![0; sector];
-    let mut backup = vec![0; sector];
-    let read = volume
-        .read_raw_at(0, &mut primary)
-        .and_then(|_| volume.read_raw_at(offset, &mut backup));
-    match read {
-        Ok(()) if primary == backup => {}
-        Ok(()) => report.note("backup_boot_sector_mismatch", None, || {
-            format!("backup boot sector at byte offset {offset:#x} differs from the primary")
-        }),
-        Err(error) => report.note("backup_boot_sector_mismatch", None, || {
-            format!("backup boot sector at byte offset {offset:#x} unavailable: {error:#}")
-        }),
-    }
 }
 
 fn check_mirror(volume: &mut Volume, report: &mut Report) -> Result<()> {

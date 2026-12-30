@@ -28,11 +28,6 @@ address the volume (`src/parser/boot_sector.rs`):
 - `clusters = total_sectors / sectors_per_cluster`; `volume_bytes =
   total_sectors × sector_size`; cluster size must be a power of two no larger
   than 2 MiB.
-- The backup boot sector is the sector at byte offset `total_sectors ×
-  sector_size` (one sector past the counted volume; `mkntfs` writes the full
-  logical sector there). `fsck` reports `backup_boot_sector_mismatch` when it
-  differs from the primary or is missing, and `repair-all` copies the primary
-  boot sector back over it.
 - Partition/device addresses are rounded to the device block size; on macOS
   `/dev/rdiskNsM` rejects reads/writes that are not block-aligned (EINVAL) —
   sub-block edits need aligned read-modify-write (`write_target_edits`).
@@ -343,7 +338,7 @@ blocks plus a `$BITMAP` (0xb0, usually resident).
 ## 11. Verification invariants (`fsck --check`)
 
 Per-volume checks in order: volume flags (`$Volume`), `$LogFile` state, MFT
-bitmap availability, `$MFTMirr` agreement, backup boot sector agreement, every
+bitmap availability, `$MFTMirr` agreement, every
 initialized MFT slot (slot parse, bitmap/header mismatch, nondecreasing
 attribute types, non-resident runs valid, directory/file name links collected,
 extension base checks), cluster claims vs `$Bitmap`, then every directory's

@@ -514,44 +514,6 @@ fn reports_unordered_mft_attributes_without_writing() {
 }
 
 #[test]
-fn reports_mismatched_backup_boot_sector_without_writing() {
-    let scratch = Scratch::new();
-    let source = scratch.join("backup-boot.img");
-    volume_check_image(&source, false, false, false);
-    common::corrupt_backup_boot_sector(&source);
-    let original = fs::read(&source).unwrap();
-    let report = check(&source, 2);
-    assert!(has(&report, "backup_boot_sector_mismatch"), "{report:#}");
-    assert_eq!(fs::read(&source).unwrap(), original);
-}
-
-#[test]
-fn accepts_a_matching_backup_boot_sector_without_findings() {
-    let scratch = Scratch::new();
-    let source = scratch.join("matching-backup.img");
-    volume_check_image(&source, false, false, false);
-    let report = check(&source, 0);
-    assert!(!has(&report, "backup_boot_sector_mismatch"), "{report:#}");
-}
-
-#[test]
-fn reports_unavailable_backup_boot_sector_without_writing() {
-    let scratch = Scratch::new();
-    let source = scratch.join("missing-backup.img");
-    let mut disk = volume_check_image(&source, false, false, false);
-    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
-    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
-    let volume_bytes = total * sector;
-    // The primary boot sector still fits in the volume, but the backup sector
-    // at the last volume offset is outside the source file.
-    disk.truncate(volume_bytes);
-    fs::write(&source, &disk).unwrap();
-    let report = check(&source, 2);
-    assert!(has(&report, "backup_boot_sector_mismatch"), "{report:#}");
-    assert_eq!(fs::read(&source).unwrap(), disk);
-}
-
-#[test]
 fn reports_unordered_attributes_on_non_directory_records() {
     let scratch = Scratch::new();
     let source = scratch.join("unordered-attrs-record8.img");

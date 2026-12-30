@@ -81,8 +81,7 @@ sudo rust-ntfs-recover fsck --check /dev/rdiskNsM --json
 ```
 
 The checker scans the initialized MFT and compares it with both allocation
-bitmaps. It reports overlapping cluster claims, checks the MFT mirror and the
-backup boot sector, validates ordered attributes, compares directory `$I30`
+bitmaps. It reports overlapping cluster claims, checks the MFT mirror, validates ordered attributes, compares directory `$I30`
 indexes with live `$FILE_NAME` links and the volume `$UpCase` collation order,
 and inspects the `$LogFile` restart pages independently of the volume dirty
 flag. A volume marked dirty, a journal of uncertain state, or incomplete
@@ -147,7 +146,6 @@ rust-ntfs-recover repair-all partition.img --cache reads.cache --json
 
 `repair-all` plans and executes safe metadata phases in order:
 
-- backup boot sector synchronization from the primary boot sector
 - `$MFTMirr` synchronization with primary MFT records
 - invalid MFT extension base-reference repair (when one live base is proven)
 - `FILE_NAME` parent sequence/reference repair (when the parent directory is proven)

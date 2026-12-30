@@ -3,7 +3,7 @@
 
 Builds mutated copies of a Windows-created NTFS fixture for each restriction
 introduced from ntfs-3g verification (boot/geometry encodings, MFT mirror
-placement, backup boot sector, unordered attributes, unordered index entries)
+placement, unordered attributes, unordered index entries)
 and checks two things:
 
   1. our binary rejects/reports the input (tool expectations), and
@@ -109,25 +109,6 @@ def mutate_mirror(kind: str):
         patch_boot_bytes(path, [(0x38, struct.pack("<Q", value))])
 
     return apply
-
-
-def mutate_backup_corrupt(path: Path):
-    data = bytearray(path.read_bytes())
-    boot = faults.Boot(data)
-    offset = boot.total_sectors * boot.bytes_per_sector
-    if offset >= len(data):
-        raise MutationError("backup boot sector outside image")
-    data[offset] ^= 0xFF
-    path.write_bytes(data)
-
-
-def mutate_backup_truncated(path: Path):
-    data = bytearray(path.read_bytes())
-    boot = faults.Boot(data)
-    offset = boot.total_sectors * boot.bytes_per_sector
-    if offset >= len(data):
-        raise MutationError("backup boot sector outside image")
-    path.write_bytes(data[:offset])
 
 
 def find_record_with_name(volume: faults.Volume, name: str):
@@ -340,26 +321,6 @@ def build_cases():
                 "tool_error_contains": ["invalid NTFS volume geometry"],
             }
         )
-    cases.append(
-        {
-            "name": "backup-boot-corrupt",
-            "category": "backup_boot",
-            "description": "flip a byte in the backup boot sector",
-            "mutate": mutate_backup_corrupt,
-            "tool_exit": 2,
-            "tool_findings": ["backup_boot_sector_mismatch"],
-        }
-    )
-    cases.append(
-        {
-            "name": "backup-boot-truncated",
-            "category": "backup_boot",
-            "description": "truncate the image at the backup boot sector",
-            "mutate": mutate_backup_truncated,
-            "tool_exit": 2,
-            "tool_findings": ["backup_boot_sector_mismatch"],
-        }
-    )
     cases.append(
         {
             "name": "unordered-mft-attributes",

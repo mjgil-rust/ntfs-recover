@@ -110,17 +110,6 @@ fn write_backup_sector(disk: &mut [u8]) {
 }
 
 #[allow(dead_code)]
-pub fn corrupt_backup_boot_sector(path: &Path) -> usize {
-    let mut disk = fs::read(path).unwrap();
-    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
-    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
-    let offset = total * sector;
-    disk[offset] ^= 0xff;
-    fs::write(path, &disk).unwrap();
-    offset
-}
-
-#[allow(dead_code)]
 pub fn reverse_index_entries(path: &Path, block_offset: usize) {
     let mut disk = fs::read(path).unwrap();
     let block = &mut disk[block_offset..block_offset + CLUSTER];
