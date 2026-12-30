@@ -81,13 +81,14 @@ sudo rust-ntfs-recover fsck --check /dev/rdiskNsM --json
 ```
 
 The checker scans the initialized MFT and compares it with both allocation
-bitmaps. It reports overlapping cluster claims, checks the MFT mirror, compares
-directory `$I30` indexes with live `$FILE_NAME` links, and inspects the
-`$LogFile` restart pages independently of the volume dirty flag. A volume marked
-dirty, a journal of uncertain state, or incomplete ownership data prevents a
-verdict on allocated clusters with no known owner. Use
-`allocation_comparison_complete` in the JSON report to see whether that check
-ran. Findings include totals and up to 32 examples per kind.
+bitmaps. It reports overlapping cluster claims, checks the MFT mirror and the
+backup boot sector, validates ordered attributes, compares directory `$I30`
+indexes with live `$FILE_NAME` links and the volume `$UpCase` collation order,
+and inspects the `$LogFile` restart pages independently of the volume dirty
+flag. A volume marked dirty, a journal of uncertain state, or incomplete
+ownership data prevents a verdict on allocated clusters with no known owner.
+Use `allocation_comparison_complete` in the JSON report to see whether that
+check ran. Findings include totals and up to 32 examples per kind.
 
 Exit status 0 means the checks passed, 2 means the check reported findings or
 unverifiable metadata, and 1 means it could not open or scan the volume. This
@@ -146,10 +147,11 @@ rust-ntfs-recover repair-all partition.img --cache reads.cache --json
 
 `repair-all` plans and executes safe metadata phases in order:
 
+- backup boot sector synchronization from the primary boot sector
 - `$MFTMirr` synchronization with primary MFT records
 - invalid MFT extension base-reference repair (when one live base is proven)
 - `FILE_NAME` parent sequence/reference repair (when the parent directory is proven)
-- directory index rebuilds (stale/missing/duplicate/name-mismatch entries) for all affected directories, using one MFT name scan, including extents stored in `$ATTRIBUTE_LIST` extension records
+- directory index rebuilds (stale/missing/duplicate/name-mismatch/out-of-order entries) for all affected directories, using one MFT name scan, including extents stored in `$ATTRIBUTE_LIST` extension records
 - MFT allocation bitmap updates for live records marked free and empty/unused slots marked allocated
 - dirty/chkdsk volume flag clearing (with `--allow-unverified-log` when `$LogFile` is 0xff)
 - cluster bitmap repairs marking proven ownership allocated; unclaimed allocated

@@ -100,6 +100,103 @@ fn protect(buf: &mut [u8], offset: usize) {
     }
 }
 
+fn write_backup_sector(disk: &mut [u8]) {
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    let offset = total * sector;
+    assert!(offset + sector <= disk.len(), "backup boot sector out of range");
+    let boot = disk[..sector].to_vec();
+    disk[offset..offset + sector].copy_from_slice(&boot);
+}
+
+#[allow(dead_code)]
+pub fn corrupt_backup_boot_sector(path: &Path) -> usize {
+    let mut disk = fs::read(path).unwrap();
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    let offset = total * sector;
+    disk[offset] ^= 0xff;
+    fs::write(path, &disk).unwrap();
+    offset
+}
+
+#[allow(dead_code)]
+pub fn reverse_index_entries(path: &Path, block_offset: usize) {
+    let mut disk = fs::read(path).unwrap();
+    let block = &mut disk[block_offset..block_offset + CLUSTER];
+    let usa = usize::from(u16::from_le_bytes([block[4], block[5]]));
+    let count = usize::from(u16::from_le_bytes([block[6], block[7]]));
+    assert_eq!(count, CLUSTER / 512 + 1);
+    for sector in 1..count {
+        let tail = sector * 512 - 2;
+        let original = u16::from_le_bytes([block[usa + sector * 2], block[usa + sector * 2 + 1]]);
+        block[tail..tail + 2].copy_from_slice(&original.to_le_bytes());
+    }
+    let node = &mut block[24..];
+    let first = u32::from_le_bytes(node[0..4].try_into().unwrap()) as usize;
+    let end = u32::from_le_bytes(node[4..8].try_into().unwrap()) as usize;
+    let mut entries = Vec::new();
+    let mut cursor = first;
+    let terminal = loop {
+        assert!(cursor + 16 <= end, "missing index terminal entry");
+        let len = usize::from(u16::from_le_bytes([node[cursor + 8], node[cursor + 9]]));
+        let flags = u16::from_le_bytes([node[cursor + 12], node[cursor + 13]]);
+        assert!(len >= 16 && cursor + len <= end);
+        let entry = node[cursor..cursor + len].to_vec();
+        if flags & 2 != 0 {
+            break entry;
+        }
+        entries.push(entry);
+        cursor += len;
+    };
+    entries.reverse();
+    let mut out = first;
+    node[first..end].fill(0);
+    for entry in entries {
+        node[out..out + entry.len()].copy_from_slice(&entry);
+        out += entry.len();
+    }
+    node[out..out + terminal.len()].copy_from_slice(&terminal);
+    out += terminal.len();
+    put32(node, 4, out as u32);
+    protect(block, 40);
+    fs::write(path, disk).unwrap();
+}
+
+#[allow(dead_code)]
+pub fn swap_first_two_attributes(path: &Path, number: usize) {
+    let mut disk = fs::read(path).unwrap();
+    let raw = &mut disk[MFT + number * RECORD..MFT + (number + 1) * RECORD];
+    let usa = usize::from(u16::from_le_bytes([raw[4], raw[5]]));
+    let count = usize::from(u16::from_le_bytes([raw[6], raw[7]]));
+    for sector in 1..count {
+        let tail = sector * 512 - 2;
+        let original = u16::from_le_bytes([raw[usa + sector * 2], raw[usa + sector * 2 + 1]]);
+        raw[tail..tail + 2].copy_from_slice(&original.to_le_bytes());
+    }
+    let first = usize::from(u16::from_le_bytes([raw[20], raw[21]]));
+    let used = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
+    let end = used - 8;
+    let mut attrs = Vec::new();
+    let mut cursor = first;
+    while cursor < end {
+        let len = u32::from_le_bytes(raw[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        assert!(len > 0 && cursor + len <= end);
+        attrs.push(raw[cursor..cursor + len].to_vec());
+        cursor += len;
+    }
+    assert!(attrs.len() >= 2);
+    attrs.swap(0, 1);
+    raw[first..end].fill(0);
+    let mut out = first;
+    for attr in attrs {
+        raw[out..out + attr.len()].copy_from_slice(&attr);
+        out += attr.len();
+    }
+    protect(raw, usa);
+    fs::write(path, disk).unwrap();
+}
+
 fn record(disk: &mut [u8], number: usize, seq: u16, flags: u16, attrs: &[Vec<u8>]) {
     let offset = MFT + number * RECORD;
     let buf = &mut disk[offset..offset + RECORD];
@@ -238,8 +335,42 @@ pub fn image(path: &Path, external: bool, stale: bool, missing: bool) -> Vec<u8>
         IN_USE,
         &[resident(0x30, "", &filename("Other.txt"))],
     );
+    write_backup_sector(&mut disk);
     fs::write(path, &disk).unwrap();
     disk
+}
+
+#[allow(dead_code)]
+pub fn clean_volume_with_upcase(path: &Path) {
+    let mut disk = volume_check_image(path, false, false, false);
+    disk.resize(49 * CLUSTER, 0);
+    let sectors = disk.len() as u64 / 512;
+    put64(&mut disk, 40, sectors - 1);
+    for unit in 0u16..=u16::MAX {
+        let folded = if unit <= 127 {
+            u16::from((unit as u8).to_ascii_uppercase())
+        } else {
+            unit
+        };
+        put16(&mut disk, 16 * CLUSTER + usize::from(unit) * 2, folded);
+    }
+    record(
+        &mut disk,
+        10,
+        2,
+        IN_USE,
+        &[
+            resident(0x30, "", &filename("Other.txt")),
+            nonresident(0x80, "", 16, 32),
+        ],
+    );
+    let mut bitmap = [0u8; 6];
+    bitmap[0] = 0xff;
+    bitmap[1] = 0x01;
+    bitmap[2..].fill(0xff);
+    record(&mut disk, 6, 6, IN_USE, &[resident(0x80, "", &bitmap)]);
+    write_backup_sector(&mut disk);
+    fs::write(path, &disk).unwrap();
 }
 
 pub fn cross_link_index_cluster(path: &Path) {
@@ -269,6 +400,7 @@ fn add_upcase_space(disk: &mut Vec<u8>) {
         };
         put16(disk, 16 * CLUSTER + usize::from(unit) * 2, folded);
     }
+    write_backup_sector(disk);
 }
 
 #[allow(dead_code)]
@@ -761,7 +893,7 @@ pub fn move_directory_index_to_extension(path: &Path) {
         entry
     };
     let mut list = Vec::new();
-    list.extend_from_slice(&named_entry(0x90, base_ref, 0));
+    list.extend_from_slice(&named_entry(0x90, base_ref, 1));
     list.extend_from_slice(&named_entry(0xa0, reference(11, 1), 0));
     list.extend_from_slice(&named_entry(0xb0, reference(11, 1), 1));
     let raw = &disk[MFT + 5 * RECORD..MFT + 6 * RECORD];
@@ -779,12 +911,13 @@ pub fn move_directory_index_to_extension(path: &Path) {
         5,
         IN_USE | 2,
         &[
-            resident(0x90, "$I30", &root_data),
             resident(0x20, "", &list),
+            resident(0x90, "$I30", &root_data),
         ],
     );
     // Mark MFT record 11 allocated in the MFT bitmap (record 0 and mirror).
     disk[MFT + 56 + 72 + 25] |= 0x08;
     disk[5 * CLUSTER + 56 + 72 + 25] |= 0x08;
+    write_backup_sector(&mut disk);
     fs::write(path, &disk).unwrap();
 }

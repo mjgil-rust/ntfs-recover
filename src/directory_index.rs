@@ -1,5 +1,6 @@
 //! Check NTFS directory names against the live MFT. Repair an isolated resident leaf on a copy.
-use std::collections::HashSet;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -24,6 +25,16 @@ const INDEX_ROOT: u32 = 0x90;
 pub(crate) const INDEX_ALLOCATION: u32 = 0xa0;
 const INDEX_NAME: &str = "$I30";
 const BITMAP_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Unit in bytes of `$I30` index child VCNs (NTFS_BLOCK_SIZE when an index
+/// block is smaller than a cluster, otherwise the cluster size).
+pub(crate) fn index_vcn_size(cluster_size: u32, index_block_size: u32) -> u64 {
+    if cluster_size <= index_block_size {
+        u64::from(cluster_size)
+    } else {
+        crate::check_volume::UPDATE_STRIDE as u64
+    }
+}
 
 mod rebuild;
 #[cfg(test)]
@@ -542,6 +553,9 @@ fn inspect(
             collapse: None,
         });
     }
+    let root_links: Vec<Link> = root.entries.iter().map(|entry| entry.link.clone()).collect();
+    let root_children = root.children.clone();
+    let mut order_nodes: HashMap<u64, (Vec<Link>, Vec<u64>)> = HashMap::new();
     match (allocation, bitmap) {
         (Some(blocks), Some(bitmap)) => {
             let allocated = bitmap
@@ -554,11 +568,7 @@ fn inspect(
                     && bitmap.len() as u64 * 8 >= blocks.len() / block_size,
                 "index allocation and bitmap lengths disagree"
             );
-            let vcn_size = if block_size >= u64::from(volume.boot.cluster_size) {
-                u64::from(volume.boot.cluster_size)
-            } else {
-                u64::from(volume.boot.bytes_per_sector)
-            };
+            let vcn_size = index_vcn_size(volume.boot.cluster_size, index_size);
             let mut seen = HashSet::new();
             while let Some(vcn) = root.children.pop() {
                 let offset = vcn.checked_mul(vcn_size).context("index VCN overflow")?;
@@ -650,6 +660,16 @@ fn inspect(
                         }
                     }
                 }
+                order_nodes.insert(
+                    vcn,
+                    (
+                        node.entries
+                            .iter()
+                            .map(|entry| entry.link.clone())
+                            .collect(),
+                        node.children.clone(),
+                    ),
+                );
                 root.children.extend(node.children);
             }
             ensure!(
@@ -665,6 +685,16 @@ fn inspect(
         _ => bail!("index allocation and bitmap must be present together"),
     }
 
+    {
+        let upcase = volume.upcase_table();
+        check_index_order(
+            &root_links,
+            &root_children,
+            &order_nodes,
+            upcase,
+            &mut inspection.report,
+        )?;
+    }
     if let Some(expected) = expected {
         compare_backlinks(expected, &indexed, &mut inspection.report);
     } else if !forward_only {
@@ -677,6 +707,87 @@ fn inspect(
         )?;
     }
     Ok(inspection)
+}
+
+fn fold_unit(unit: u16, upcase: Option<&[u16]>) -> u16 {
+    match upcase {
+        Some(table) => table.get(usize::from(unit)).copied().unwrap_or(unit),
+        None if (b'a' as u16..=b'z' as u16).contains(&unit) => unit - 32,
+        None => unit,
+    }
+}
+
+fn collate_names(a: &Name, b: &Name, upcase: Option<&[u16]>) -> CmpOrdering {
+    let a_folded: Vec<u16> = a
+        .utf16
+        .iter()
+        .map(|unit| fold_unit(*unit, upcase))
+        .collect();
+    let b_folded: Vec<u16> = b
+        .utf16
+        .iter()
+        .map(|unit| fold_unit(*unit, upcase))
+        .collect();
+    a_folded
+        .cmp(&b_folded)
+        .then_with(|| a.utf16.cmp(&b.utf16))
+}
+
+fn check_index_order(
+    root_links: &[Link],
+    root_children: &[u64],
+    nodes: &HashMap<u64, (Vec<Link>, Vec<u64>)>,
+    upcase: Option<&[u16]>,
+    report: &mut Report,
+) -> Result<()> {
+    enum Action {
+        Node(u64),
+        Key(Link),
+    }
+    fn push(stack: &mut Vec<Action>, entries: &[Link], children: &[u64]) -> Result<()> {
+        if children.is_empty() {
+            for entry in entries.iter().rev() {
+                stack.push(Action::Key(entry.clone()));
+            }
+            return Ok(());
+        }
+        ensure!(
+            children.len() == entries.len() + 1,
+            "index children disagree with entries"
+        );
+        stack.push(Action::Node(*children.last().unwrap()));
+        for index in (0..entries.len()).rev() {
+            stack.push(Action::Key(entries[index].clone()));
+            stack.push(Action::Node(children[index]));
+        }
+        Ok(())
+    }
+    let mut stack = Vec::new();
+    push(&mut stack, root_links, root_children)?;
+    let mut previous: Option<Link> = None;
+    while let Some(action) = stack.pop() {
+        match action {
+            Action::Node(vcn) => {
+                let (entries, children) = nodes
+                    .get(&vcn)
+                    .with_context(|| format!("index node VCN {vcn} missing during order check"))?;
+                push(&mut stack, entries, children)?;
+            }
+            Action::Key(link) => {
+                if let Some(previous) = &previous {
+                    if collate_names(&previous.name, &link.name, upcase) == CmpOrdering::Greater {
+                        report.findings.push(Finding::link(
+                            "unordered_index_entry",
+                            &link,
+                            format!("collation order after {}", previous.display_name()),
+                        ));
+                    }
+                }
+                previous = Some(link);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_node(
@@ -1081,11 +1192,7 @@ fn compute_index_entries(volume: &mut Volume, number: u64) -> Result<Vec<Link>> 
     };
     let index_size = volume.boot.index_record_size as usize;
     let block_size = u64::from(volume.boot.index_record_size);
-    let vcn_size = if block_size >= u64::from(volume.boot.cluster_size) {
-        u64::from(volume.boot.cluster_size)
-    } else {
-        u64::from(volume.boot.bytes_per_sector)
-    };
+    let vcn_size = index_vcn_size(volume.boot.cluster_size, volume.boot.index_record_size);
     let mut seen = HashSet::new();
     let mut pending = root.children;
     while let Some(vcn) = pending.pop() {
@@ -1524,5 +1631,185 @@ impl TemporaryImage {
 impl Drop for TemporaryImage {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> Name {
+        Name {
+            parent: 5,
+            namespace: 1,
+            utf16: text.encode_utf16().collect(),
+        }
+    }
+
+    fn standard_upcase() -> Vec<u16> {
+        (0u16..=u16::MAX)
+            .map(|unit| {
+                if (b'a' as u16..=b'z' as u16).contains(&unit) {
+                    unit - 32
+                } else {
+                    unit
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collation_uses_the_volume_upcase_table_and_case_tiebreak() {
+        let mut table = standard_upcase();
+        table[0xE9] = u16::from(b'A');
+        assert_eq!(
+            collate_names(&name("é.txt"), &name("z.txt"), Some(&table)),
+            CmpOrdering::Less
+        );
+        assert_eq!(
+            collate_names(&name("é.txt"), &name("z.txt"), None),
+            CmpOrdering::Greater
+        );
+        assert_eq!(
+            collate_names(&name("A.txt"), &name("a.txt"), Some(&table)),
+            CmpOrdering::Less
+        );
+        assert_eq!(
+            collate_names(&name("a.txt"), &name("B.txt"), Some(&table)),
+            CmpOrdering::Less
+        );
+    }
+
+    #[test]
+    fn index_vcn_size_matches_ntfs_block_rules() {
+        assert_eq!(index_vcn_size(4096, 4096), 4096);
+        assert_eq!(index_vcn_size(4096, 8192), 4096);
+        assert_eq!(index_vcn_size(65536, 4096), 512);
+        assert_eq!(index_vcn_size(2 * 1024 * 1024, 4096), 512);
+    }
+
+    #[test]
+    fn index_vcn_size_matrix_and_sector_size_gap() {
+        for cluster in [512u32, 1024, 2048, 4096, 8192, 65536, 2 * 1024 * 1024] {
+            for block in [512u32, 1024, 2048, 4096, 8192, 65536] {
+                let expected = if cluster <= block { u64::from(cluster) } else { 512 };
+                assert_eq!(
+                    index_vcn_size(cluster, block),
+                    expected,
+                    "cluster={cluster} block={block}"
+                );
+            }
+        }
+        // The previous rule used bytes_per_sector when the index block was
+        // smaller than the cluster. On 1024/2048/4096-byte sectors that gave
+        // 1024/2048/4096 instead of the fixed NTFS protection block size 512.
+        // In particular a 4Kn volume with 64 KiB clusters and a 4 KiB index
+        // block needs 512-byte VCN strides; this is exercised on a real
+        // mkntfs image by checks_multiblock_directories_on_4k_sectors_with_large_clusters.
+        for (cluster, block) in [(65536u32, 4096u32), (2 * 1024 * 1024, 4096)] {
+            assert_eq!(index_vcn_size(cluster, block), 512);
+        }
+    }
+
+    fn link(name: &str, reference: u64) -> Link {
+        Link {
+            reference,
+            name: Name {
+                parent: 5,
+                namespace: 1,
+                utf16: name.encode_utf16().collect(),
+            },
+        }
+    }
+
+    fn empty_report() -> Report {
+        Report {
+            record: 5,
+            volume_serial: 0,
+            entries: 0,
+            index_blocks: 0,
+            checked_backlinks: false,
+            findings: Vec::new(),
+        }
+    }
+
+    fn kinds(report: &Report) -> Vec<&'static str> {
+        report.findings.iter().map(|finding| finding.kind).collect()
+    }
+
+    #[test]
+    fn index_order_check_rejects_out_of_order_keys_and_tie_order() {
+        let mut report = empty_report();
+        let ordered = vec![
+            link("A.txt", 1),
+            link("a.txt", 2),
+            link("B.txt", 3),
+            link("b.txt", 4),
+        ];
+        check_index_order(&ordered, &[], &HashMap::new(), None, &mut report).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", kinds(&report));
+
+        for names in [
+            vec!["a.txt", "A.txt"],       // wrong case tie-break
+            vec!["B.txt", "a.txt"],       // folded B > A
+            vec!["Other.txt", "Keep.txt"], // reversed ASCII order
+        ] {
+            let mut report = empty_report();
+            let links: Vec<Link> = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| link(name, index as u64 + 1))
+                .collect();
+            check_index_order(&links, &[], &HashMap::new(), None, &mut report).unwrap();
+            assert!(
+                kinds(&report).contains(&"unordered_index_entry"),
+                "{names:?}: {:?}",
+                kinds(&report)
+            );
+        }
+
+        // Equal keys are duplicate-index findings elsewhere, not ordering errors.
+        let mut report = empty_report();
+        let duplicates = vec![link("Same.txt", 1), link("Same.txt", 2)];
+        check_index_order(&duplicates, &[], &HashMap::new(), None, &mut report).unwrap();
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn index_order_check_uses_upcase_table_and_spans_children() {
+        let mut table = standard_upcase();
+        table[0xE9] = u16::from(b'A');
+        let mut report = empty_report();
+        let accented = vec![link("é.txt", 1), link("z.txt", 2)];
+        check_index_order(&accented, &[], &HashMap::new(), Some(&table), &mut report).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", kinds(&report));
+
+        let mut report = empty_report();
+        check_index_order(&accented, &[], &HashMap::new(), None, &mut report).unwrap();
+        assert!(kinds(&report).contains(&"unordered_index_entry"));
+
+        // Root separators: child 10, root key M, child 20, root key Z, child 30.
+        let root = vec![link("M.txt", 1), link("Z.txt", 2)];
+        let mut nodes = HashMap::new();
+        nodes.insert(10u64, (vec![link("A.txt", 3)], Vec::new()));
+        nodes.insert(20u64, (vec![link("N.txt", 4)], Vec::new()));
+        nodes.insert(30u64, (vec![link("z.txt", 5)], Vec::new()));
+        let mut report = empty_report();
+        check_index_order(&root, &[10, 20, 30], &nodes, None, &mut report).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", kinds(&report));
+
+        // A key in child 20 sorting before root separator M is invalid.
+        nodes.insert(20u64, (vec![link("L.txt", 4)], Vec::new()));
+        let mut report = empty_report();
+        check_index_order(&root, &[10, 20, 30], &nodes, None, &mut report).unwrap();
+        assert!(kinds(&report).contains(&"unordered_index_entry"));
+
+        // Structural mismatch: children must be entries + 1.
+        let mut report = empty_report();
+        let error = check_index_order(&root, &[10, 20], &nodes, None, &mut report).unwrap_err();
+        assert!(
+            error.to_string().contains("index children disagree with entries"),
+            "{error:#}"
+        );
     }
 }

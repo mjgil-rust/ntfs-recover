@@ -34,6 +34,8 @@ pub struct Volume {
     cache: Option<crate::read_cache::ReadCache>,
     index_cache: Option<crate::index_cache::IndexCache>,
     tracked_reads: Option<Vec<(u64, u64)>>,
+    upcase: Option<Vec<u16>>,
+    upcase_loaded: bool,
 }
 
 #[derive(Clone, Default)]
@@ -402,6 +404,31 @@ impl Stream {
     }
 }
 
+const UPCASE_RECORD: u64 = 10;
+const UPCASE_BYTES: usize = 2 * (1 << 16);
+
+fn read_upcase_table(volume: &mut Volume) -> Option<Vec<u16>> {
+    let record = volume.file_record(UPCASE_RECORD).ok()?;
+    if !record.header.is_in_use() {
+        return None;
+    }
+    let attr = record.named(ATTR_DATA, "").ok()??;
+    let bytes = volume
+        .attribute_bytes(&record, attr, UPCASE_BYTES as u64)
+        .ok()?;
+    if bytes.len() != UPCASE_BYTES {
+        return None;
+    }
+    let table: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let ascii_ok = (0u16..=127).all(|unit| {
+        table[usize::from(unit)] == u16::from((unit as u8).to_ascii_uppercase())
+    });
+    ascii_ok.then_some(table)
+}
+
 impl Volume {
     pub fn open(file: File, forward_only: bool) -> Result<Self> {
         Self::open_with_overlay(file, forward_only, Vec::new())
@@ -456,9 +483,13 @@ impl Volume {
             matches!(sector, 512 | 1024 | 2048 | 4096)
                 && cluster.is_power_of_two()
                 && cluster >= sector
+                && cluster <= 2 * 1024 * 1024
                 && volume_bytes <= bytes
                 && boot.mft_start_cluster != 0
-                && boot.mft_start_cluster < volume_bytes / cluster,
+                && boot.mft_start_cluster < volume_bytes / cluster
+                && boot.mft_mirror_start_cluster != 0
+                && boot.mft_mirror_start_cluster < volume_bytes / cluster
+                && boot.mft_start_cluster != boot.mft_mirror_start_cluster,
             "invalid NTFS volume geometry"
         );
         for record in [boot.mft_record_size, boot.index_record_size] {
@@ -481,6 +512,8 @@ impl Volume {
             cache,
             index_cache,
             tracked_reads: None,
+            upcase: None,
+            upcase_loaded: false,
         };
         let mut bytes = vec![0; record_size];
         volume.read_at(start, &mut bytes)?;
@@ -1085,6 +1118,25 @@ impl Volume {
             cache.put(number, payload, deps)?;
         }
         Ok(())
+    }
+
+    /// Read source bytes directly, bypassing the persistent read cache and overlays.
+    pub(crate) fn read_raw_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .context("disk offset overflow")?;
+        ensure!(end <= self.bytes, "disk read outside the partition");
+        read_source_at(&mut self.file, self.device_block, self.bytes, offset, bytes)?;
+        Ok(())
+    }
+
+    /// Load and cache the volume's `$UpCase` mapping (record 10, unnamed DATA).
+    pub(crate) fn upcase_table(&mut self) -> Option<&[u16]> {
+        if !self.upcase_loaded {
+            self.upcase = read_upcase_table(self);
+            self.upcase_loaded = true;
+        }
+        self.upcase.as_deref()
     }
 
     pub(crate) fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<()> {

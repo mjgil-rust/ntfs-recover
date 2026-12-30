@@ -34,6 +34,7 @@ const CLUSTER_OWNERSHIP_BLOCKERS: &[&str] = &[
 ];
 const INDEX_KINDS: &[&str] = &[
     "directory_index_unavailable",
+    "unordered_index_entry",
     "missing index entry",
     "duplicate index entry",
     "invalid index reference",
@@ -241,6 +242,7 @@ fn build_plan(
         plan_directory_indexes(volume, report, opts, &mut plan)?;
         plan_mft_allocation(volume, report, opts, &mut plan)?;
         plan_dirty_flag(volume, report, &mut plan)?;
+        plan_boot_backup(volume, report, &mut plan)?;
         let extra_claims = plan_cross_links(volume, report, opts, claims, &mut plan)?;
         plan_cluster_bitmap(volume, report, claims, &extra_claims, opts, &mut plan)?;
         plan_unhandled(report, opts, &mut plan);
@@ -1685,6 +1687,46 @@ fn plan_mft_allocation(
     Ok(())
 }
 
+fn plan_boot_backup(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
+    if !report
+        .finding_counts
+        .contains_key("backup_boot_sector_mismatch")
+    {
+        return Ok(());
+    }
+    let sector = usize::from(volume.boot.bytes_per_sector);
+    let offset = volume
+        .boot
+        .total_sectors
+        .checked_mul(u64::from(volume.boot.bytes_per_sector))
+        .context("backup boot sector offset overflow")?;
+    if offset
+        .checked_add(sector as u64)
+        .is_none_or(|end| end > volume.size())
+    {
+        plan.block(
+            "backup_boot_sector_mismatch",
+            None,
+            "backup boot sector lies outside the source",
+        );
+        return Ok(());
+    }
+    let mut primary = vec![0; sector];
+    let mut backup = vec![0; sector];
+    volume.read_raw_at(0, &mut primary)?;
+    volume.read_raw_at(offset, &mut backup)?;
+    if primary != backup {
+        plan.add_edit(SectorEdit::new(
+            offset,
+            backup,
+            primary,
+            "boot-backup",
+            "copy the primary boot sector to the backup boot sector",
+        ));
+    }
+    Ok(())
+}
+
 fn plan_dirty_flag(volume: &mut Volume, report: &Report, plan: &mut Plan) -> Result<()> {
     if report.dirty != Some(true) {
         return Ok(());
@@ -2512,6 +2554,8 @@ fn parse_cross_link_detail(detail: &str) -> Option<CrossLink> {
 fn plan_unhandled(report: &Report, opts: &Options, plan: &mut Plan) {
     let handled = [
         "directory_index_unavailable",
+        "unordered_index_entry",
+        "backup_boot_sector_mismatch",
         "missing index entry",
         "duplicate index entry",
         "invalid index reference",

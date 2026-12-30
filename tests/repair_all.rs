@@ -657,3 +657,157 @@ fn repair_all_orphan_detach_policy_detaches_unprovable_parent_records() {
     let clean = run(&["fsck", "--check", path(&fixed)]);
     assert!(clean.status.success(), "{}", text(&clean));
 }
+
+#[test]
+fn repair_all_repairs_a_mismatched_backup_boot_sector() {
+    let scratch = Scratch::new();
+    let input = scratch.join("backup-boot.img");
+    let fixed = scratch.join("backup-boot-fixed.img");
+    let clean = common::volume_check_image(&input, false, false, false);
+    common::corrupt_backup_boot_sector(&input);
+    let damaged = fs::read(&input).unwrap();
+    assert_ne!(damaged, clean);
+
+    let dry = run(&["repair-all", path(&input), "--json"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(plan["phases"]["boot-backup"]["edits"], 1, "{plan:#}");
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    assert_eq!(fs::read(&fixed).unwrap(), clean);
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_rebuilds_an_unordered_directory_index() {
+    let scratch = Scratch::new();
+    let input = scratch.join("unordered-index.img");
+    let fixed = scratch.join("unordered-index-fixed.img");
+    common::clean_volume_with_upcase(&input);
+    common::reverse_index_entries(&input, common::INDEX);
+    let damaged = fs::read(&input).unwrap();
+
+    let preflight = run(&["fsck", "--check", path(&input), "--json"]);
+    assert_eq!(preflight.status.code(), Some(2), "{}", text(&preflight));
+    let report: serde_json::Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert!(
+        report["finding_counts"]
+            .as_object()
+            .unwrap()
+            .contains_key("unordered_index_entry"),
+        "{report:#}"
+    );
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(execute.status.success(), "{}", text(&execute));
+    let check = run(&["fsck", "--check", path(&fixed)]);
+    assert!(check.status.success(), "{}", text(&check));
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_blocks_missing_backup_boot_sector_outside_source() {
+    let scratch = Scratch::new();
+    let input = scratch.join("backup-outside.img");
+    let fixed = scratch.join("backup-outside-fixed.img");
+    let mut disk = common::volume_check_image(&input, false, false, false);
+    let sector = usize::from(u16::from_le_bytes([disk[11], disk[12]]));
+    let total = u64::from_le_bytes(disk[40..48].try_into().unwrap()) as usize;
+    disk.truncate(total * sector);
+    fs::write(&input, &disk).unwrap();
+    let damaged = fs::read(&input).unwrap();
+
+    let dry = run(&["repair-all", path(&input), "--json"]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        plan["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocked| blocked["kind"] == "backup_boot_sector_mismatch"),
+        "{plan:#}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(!execute.status.success(), "{}", text(&execute));
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_blocks_unordered_mft_attributes() {
+    let scratch = Scratch::new();
+    let input = scratch.join("unordered-attrs.img");
+    let fixed = scratch.join("unordered-attrs-fixed.img");
+    common::volume_check_image(&input, false, false, false);
+    common::swap_first_two_attributes(&input, 5);
+    let damaged = fs::read(&input).unwrap();
+
+    let dry = run(&["repair-all", path(&input), "--json"]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry));
+    let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        plan["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocked| blocked["kind"] == "unordered_mft_attributes"),
+        "{plan:#}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+
+    let execute = run(&[
+        "repair-all",
+        path(&input),
+        "--execute",
+        "--output",
+        path(&fixed),
+    ]);
+    assert!(!execute.status.success(), "{}", text(&execute));
+    assert!(!fixed.exists());
+    assert_eq!(fs::read(&input).unwrap(), damaged);
+}
+
+#[test]
+fn repair_all_rejects_unknown_orphan_policy() {
+    let scratch = Scratch::new();
+    let input = scratch.join("bad-orphan-policy.img");
+    let original = common::volume_check_image(&input, false, false, false);
+    let output = run(&[
+        "repair-all",
+        path(&input),
+        "--orphan-policy",
+        "delete-everything",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        text(&output).contains("unknown orphan policy"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(fs::read(&input).unwrap(), original);
+}

@@ -520,11 +520,7 @@ pub(crate) fn plan_rebuild_index(
             // Rebuild the whole `$I30` tree from the live FILE_NAME keys: every
             // allocated block (bitmap bit set) is placed in the tree so that no
             // allocated block is left unreachable.
-            let vcn_size = u64::from(if block_size as u32 >= volume.boot.cluster_size {
-                volume.boot.cluster_size
-            } else {
-                u32::from(volume.boot.bytes_per_sector)
-            });
+            let vcn_size = super::index_vcn_size(volume.boot.cluster_size, volume.boot.index_record_size);
             let mut vcns = Vec::new();
             for index in 0..bitmap.len() * 8 {
                 if bitmap[index / 8] & (1 << (index % 8)) == 0 {
