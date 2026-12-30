@@ -1,5 +1,34 @@
 # Remaining 2TB repair plan
 
+## Final result — fsck clean (v12, 2026-12-30 07:21–08:08 EST)
+
+The backed-up orphan-detach pass (`rerun-v12.sh`, work dir
+`~/ntfs-repair-backups`, `--backup repair-backup-orphan-detach-20261230-072119.json`,
+fresh cache) applied 322 edits and finished with the built-in post-repair
+verification clean:
+
+```
+REPAIR_RC=0
+APPLIED_EDITS=322
+CLEAN=True
+FINDINGS={}
+BLOCKED={}
+```
+
+The 138 orphaned `invalid_file_name_parent` links under eight deleted/reused
+parent MFT records, their orphan-only directory descendants and extension
+records were detached with `--orphan-policy detach`; their MFT slots and
+clusters were freed and the volume was remounted at `~/.mounty/2tb`
+(08:08:43 EST). The sector backup keeps the pass reversible with
+`restore-repair`.
+
+Repair of severe, multi-class real corruption: on the 2 TB drive we took
+~3,907 unavailable directory indexes, 2,996 cross-links, 11,178 unclaimed
+clusters, invalid parents, 0x49 legacy continuation extents, bad INDX blocks,
+etc. to `fsck` clean — including cross-link quarantine-copy, multi-level
+`$I30` rebuilds, `$I30` bitmap/root growth, and an explicit orphan-detach
+policy with sector backup.
+
 ## Checkpoint after v11 (2026-12-29 23:01–2026-12-30 00:17 EST)
 
 Backed-up live run (`check-ntfs-v11.KKKIlTfY/run-live.command`, work dir
@@ -112,7 +141,7 @@ Run the same invocation as a dry-run with `--json` and read `blocked`,
 `notes` and `phases` from the output. Nothing is written.
 
 ```
-sudo /Users/malcom/git/ntfs-recover/target/release/rust-ntfs-recover repair-all \
+sudo rust-ntfs-recover repair-all \
   /dev/rdisk4s1 --allow-partial --allow-unverified-log \
   --cross-link-policy quarantine-copy --release-unclaimed --json \
   > ~/ntfs-repair-backups/repair-plan-2tb.json 2> ~/ntfs-repair-backups/repair-plan-2tb.err

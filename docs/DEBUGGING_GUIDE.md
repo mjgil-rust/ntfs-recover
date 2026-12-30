@@ -146,7 +146,7 @@ Troubleshooting:
 | `target changed at offset … during repair` | The device no longer matches the plan's original bytes (stale cache, external writer, or edits already applied by an earlier partial run). Pre-write verification aborts before writing anything; delete the cache, unmount the volume, and rerun from a fresh scan. |
 | Cache seems stale after journal replay | `journal_repair::replay_in_place` writes outside the cache's invalidation path. Run without `--cache` (or delete the cache) after a replay. |
 
-Current 2 TB path: `/Users/malcom/ntfs-repair-backups/read-cache-2tb.bin`, used
+Current 2 TB path: `~/ntfs-repair-backups/read-cache-2tb.bin`, used
 by `fix-2tb-drive.sh`.
 
 ### Parsed directory index cache (`<cache>.index`)
@@ -189,6 +189,14 @@ and the write:
 
 ## 5. Repair execution, backup, and restore
 
+- `--orphan-policy detach` handles `invalid_file_name_parent` links with no
+  provable live parent by detaching the affected records: live directory
+  subtrees reachable only through them and their extension records are
+  collected, their headers marked unused, their MFT bitmap bits cleared and
+  their non-resident runs freed in `$Bitmap`. It refuses if a record has any
+  valid parent link or a descendant is linked from a live directory. This is
+  destructive (use `--backup` to keep it reversible) and only runs when the
+  policy is requested explicitly; the default `report` policy blocks them.
 - `repair-all <src> --execute --output <img>` stages a full copy (source must be
   a regular file), applies edits, runs `fsck::inspect` on the staged file, and
   publishes only when clean.
@@ -230,8 +238,8 @@ meant to change (most repair tests do this).
 
 - Device nodes: `/dev/diskNsM` (buffered) vs `/dev/rdiskNsM` (raw). The tool
   accepts either for reads and aligns to the device block size; use
-  `/dev/rdiskNsM` for speed. Raw devices are `root:operator` — user `malcom` is
-  not in `operator`, so `sudo` is required for the 2 TB drive.
+  `/dev/rdiskNsM` for speed. Raw devices are `root:operator` — a regular user
+  is not in `operator`, so `sudo` is required for the 2 TB drive.
 - `sudo` has no cached credential on macOS; the documented flow opens Terminal
   and runs `sudo /bin/bash <script>` while the user types the password:
   `osascript -e 'tell application id "com.apple.Terminal" to activate' -e 'tell

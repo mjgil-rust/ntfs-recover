@@ -5,14 +5,15 @@ set -uo pipefail
 
 DEV="/dev/disk4s1"
 RAW="/dev/rdisk4s1"
-MOUNT_POINT="/Users/malcom/.mounty/2tb"
-REPO="/Users/malcom/git/ntfs-recover"
+MOUNT_POINT="${HOME}/.mounty/2tb"
+REPO="${NTFS_RECOVER_REPO:-${HOME}/git/ntfs-recover}"
 BIN="$REPO/target/release/rust-ntfs-recover"
-CACHE="/Users/malcom/ntfs-repair-backups/read-cache-2tb.bin"
+BACKUPS="${NTFS_REPAIR_BACKUPS:-${HOME}/ntfs-repair-backups}"
+CACHE="${BACKUPS}/read-cache-2tb.bin"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-LOG="/Users/malcom/ntfs-repair-backups/repair-all-$STAMP.log"
+LOG="${BACKUPS}/repair-all-$STAMP.log"
 STATUS="/tmp/repair-all-2tb.status"
-mkdir -p /Users/malcom/ntfs-repair-backups
+mkdir -p "${BACKUPS}"
 exec > >(tee -a "$LOG") 2>&1
 
 echo "START $STAMP" > "$STATUS"
@@ -65,8 +66,8 @@ echo "REPAIR_RC=$RC" >> "$STATUS"
 
 echo "[repair-all] verifying with fsck --check (cached)"
 "$BIN" fsck --check "$RAW" --cache "$CACHE" --json \
-    > "/Users/malcom/ntfs-repair-backups/fsck-2tb-$STAMP.json" \
-    2> "/Users/malcom/ntfs-repair-backups/fsck-2tb-$STAMP.err"
+    > "${BACKUPS}/fsck-2tb-$STAMP.json" \
+    2> "${BACKUPS}/fsck-2tb-$STAMP.err"
 FSCK_RC=$?
 echo "FSCK_RC=$FSCK_RC" >> "$STATUS"
 

@@ -382,6 +382,17 @@ the counts are the authoritative summary). Useful as a regression baseline.
 | after first in-place `repair-all` pass (Dec 28 15:25; multi-extent `$I30` resolution + `--release-unclaimed`) | `directory_index_unavailable` 253; `unclaimed_allocated_clusters` 11,178 (large orphaned-allocation count after the first pass); `cross_linked_clusters` 73; `invalid_file_name_parent` 140 |
 | after second in-place pass (Dec 28 19:36, log `repair-all-20261228-193617.log`) | `directory_index_unavailable` 46; `unclaimed_allocated_clusters` 18; `cross_linked_clusters` 73; `invalid_file_name_parent` 140; `missing index entry` 202; `index target has no matching name` 72; `stale reference` 64; `invalid_extension_base` 11; `mft_record_marked_allocated` 6; `invalid_file_name` 2; `duplicate index entry` 2; `MFT allocation mismatch` 1 |
 | after v5 pass (Dec 29 12:43, 98 edits applied, `repair-exec-2tb-v5.json`) | `cross_linked_clusters` 1; `directory_index_unavailable` 42; `index target has no matching name` 71; `invalid_file_name_parent` 138; `missing index entry` 158; `stale reference` 36; `unclaimed_allocated_clusters` 101 (orphaned quarantine copies from the blocked extent — see §9) |
+| after v9 pass (Dec 29 18:51, 70 edits) | `missing index entry` 60; `directory_index_unavailable` 1; `stale reference` 0; `index target has no matching name` 0; `cross_linked_clusters` 1; `invalid_file_name_parent` 138 |
+| after v10 pass (Dec 29 20:32, 151 edits) | `missing index entry` 0; `directory_index_unavailable` 1; `cross_linked_clusters` 1; `invalid_file_name_parent` 138 |
+| after v11 backed-up pass (Dec 30 00:17, 4 edits) | only `invalid_file_name_parent` 138 (all structural classes clean) |
+| after v12 orphan-detach pass (Dec 30 08:08, 322 edits, sector backup) | **`fsck` clean — zero findings, zero blocked, `CLEAN=True`**; 138 orphan links and orphan-only subtree/extension records detached, MFT slots and clusters freed |
+
+Repair of severe, multi-class real corruption: on the 2 TB drive we took
+~3,907 unavailable directory indexes, 2,996 cross-links, 11,178 unclaimed
+clusters, invalid parents, 0x49 legacy continuation extents, bad INDX blocks,
+etc. to `fsck` clean — including cross-link quarantine-copy, multi-level
+`$I30` rebuilds, `$I30` bitmap/root growth, and an explicit orphan-detach
+policy with sector backup.
 
 Findings that reached zero by v5: `duplicate index entry`, `invalid_file_name`,
 `invalid_extension_base`, `mft_record_marked_allocated`, `MFT allocation

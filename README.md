@@ -121,6 +121,13 @@ rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
     --cross-link-policy keep-first --release-unclaimed
 rust-ntfs-recover repair-all partition.img --execute --output repaired.img \
     --cross-link-policy quarantine-copy
+
+# Explicitly detach orphaned directory links (live records whose $FILE_NAME
+# parent cannot be proven because the parent directory is deleted or reused).
+# This deletes the unreachable records, frees their MFT slots and clusters,
+# and makes the volume consistent; use --backup so it stays reversible.
+rust-ntfs-recover repair-all partition.img --execute --backup detach-backup.json \
+    --orphan-policy detach
 ```
 
 `fsck` and `repair-all` read the whole MFT and every directory index on each
@@ -159,6 +166,13 @@ unavailable metadata, and other unrepairable metadata) are listed as blocked; ex
 repaired image is published only after a full `fsck --check` passes. In-place
 device execution requires an unmounted macOS partition claimed through Disk
 Arbitration; `--no-backup` requires explicit `--yes-no-backup` confirmation.
+**Real-world result.** Repair of severe, multi-class real corruption: on the
+2 TB drive we took ~3,907 unavailable directory indexes, 2,996 cross-links,
+11,178 unclaimed clusters, invalid parents, 0x49 legacy continuation extents,
+bad INDX blocks, etc. to `fsck` clean — including cross-link quarantine-copy,
+multi-level `$I30` rebuilds, `$I30` bitmap/root growth, and an explicit
+orphan-detach policy with sector backup.
+
 See [`docs/FULL_REPAIR_PLAN.md`](docs/FULL_REPAIR_PLAN.md) for the full design.
 
 ### Repair a partition image
@@ -413,8 +427,9 @@ Notably absent: `ntfs` crate, `byteorder` (uses stdlib `from_le_bytes`), `nom`/`
   operations, test strategy, and code map.
 - [`docs/FULL_REPAIR_PLAN.md`](docs/FULL_REPAIR_PLAN.md) — repair command
   model, write-safety architecture, and implementation slices.
-- [`docs/REMAINING_REPAIR_PLAN.md`](docs/REMAINING_REPAIR_PLAN.md) — open
-  findings and blocked repair classes on the 2 TB drive.
+- [`docs/REMAINING_REPAIR_PLAN.md`](docs/REMAINING_REPAIR_PLAN.md) — completed
+  repair record for the 2 TB drive: findings history, blocked-class analysis
+  and the final `fsck`-clean result.
 - [`docs/NTFS_NOTES.md`](docs/NTFS_NOTES.md) — verified NTFS on-disk notes
   (geometry, MFT/fixups, attributes/run lists, `$I30` B-tree layout and
   invariants, `$Bitmap` claims, `$LogFile` state, cross-link/quarantine
