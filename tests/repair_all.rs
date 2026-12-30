@@ -342,6 +342,7 @@ fn repair_all_quarantine_copy_moves_the_index_when_the_later_run_list_cannot_gro
     let scratch = Scratch::new();
     let input = scratch.join("cross-copy-full.img");
     let fixed = scratch.join("cross-copy-fixed.img");
+    let backup = scratch.join("cross-copy-backup.json");
     common::cross_link_with_full_later_record(&input);
     let original = fs::read(&input).unwrap();
 
@@ -351,12 +352,23 @@ fn repair_all_quarantine_copy_moves_the_index_when_the_later_run_list_cannot_gro
         "--execute",
         "--output",
         path(&fixed),
+        "--backup",
+        path(&backup),
         "--cross-link-policy",
         "quarantine-copy",
     ]);
     assert!(execute.status.success(), "{}", text(&execute));
     let check = run(&["fsck", "--check", path(&fixed), "--json"]);
     assert!(check.status.success(), "{}", text(&check));
+    let backup_json: serde_json::Value = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    let bitmap_edits: Vec<_> = backup_json["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edit| edit["phase"] == "cluster-bitmap")
+        .collect();
+    assert_eq!(bitmap_edits.len(), 1);
+    assert_eq!(bitmap_edits[0]["original"].as_array().unwrap().len(), 4096);
 
     let repaired = fs::read(&fixed).unwrap();
     let later = common::MFT + 8 * common::RECORD;
@@ -368,6 +380,9 @@ fn repair_all_quarantine_copy_moves_the_index_when_the_later_run_list_cannot_gro
         repaired[common::INDEX..common::INDEX + 4096],
         original[common::INDEX..common::INDEX + 4096],
     );
+    let restored = run(&["restore-repair", path(&fixed), "--backup", path(&backup)]);
+    assert!(restored.status.success(), "{}", text(&restored));
+    assert_eq!(fs::read(&fixed).unwrap(), original);
 
     let mut damaged = original;
     damaged[common::INDEX] = 0;

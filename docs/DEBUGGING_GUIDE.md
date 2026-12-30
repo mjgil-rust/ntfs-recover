@@ -196,6 +196,8 @@ and the write:
   writes each edit after checking the on-disk bytes still equal `original`
   (`--backup <json>` stores original/replacement sectors for
   `restore-repair`; `--no-backup --yes-no-backup` is permanent).
+- A nonresident `$Bitmap` update backs up the changed bitmap clusters, so
+  allocating one cluster does not copy an entire bitmap extent into the backup.
 - `restore-repair <src> --backup <json>` restores original sectors in reverse
   order after checking identity (`serial`, `bytes`) and each sector matches
   either state.

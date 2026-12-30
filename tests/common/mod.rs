@@ -313,8 +313,9 @@ pub fn cross_link_with_full_later_record(path: &Path) {
     disk.copy_within(MFT..MFT + CLUSTER, 5 * CLUSTER);
     disk[7 * CLUSTER..9 * CLUSTER].fill(0);
     disk[12 * CLUSTER..14 * CLUSTER].fill(0xff);
-    let allocation_bits = [0xff, 0x38, 0xff, 0xff, 0xff, 0xff, 1];
-    record(&mut disk, 6, 6, IN_USE, &[resident(0x80, "", &allocation_bits)]);
+    let allocation_bits = [0xff, 0x3e, 0xff, 0xff, 0xff, 0xff, 1];
+    disk[9 * CLUSTER..9 * CLUSTER + allocation_bits.len()].copy_from_slice(&allocation_bits);
+    record(&mut disk, 6, 6, IN_USE, &[nonresident(0x80, "", 9, 2)]);
     record(
         &mut disk,
         10,

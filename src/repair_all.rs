@@ -5,7 +5,7 @@
 //! place with an optional durable backup / explicit `--no-backup`.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -2579,8 +2579,10 @@ fn save_backup(path: &Path, backup: &BackupFile) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).context("create repair backup")?;
-    serde_json::to_writer(&mut file, backup).context("write repair backup")?;
+    let file = options.open(path).context("create repair backup")?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, backup).context("write repair backup")?;
+    let file = writer.into_inner().context("flush repair backup")?;
     file.sync_all().context("sync repair backup")?;
     #[cfg(target_os = "macos")]
     crate::macos_disk::sync_backup(&file)?;
@@ -2592,13 +2594,8 @@ pub(crate) fn restore_backup(
     backup_path: &Path,
     cache: Option<&Path>,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
-    File::open(backup_path)
-        .context("open repair backup")?
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .context("read repair backup")?;
-    let backup: BackupFile = serde_json::from_slice(&bytes).context("parse repair backup")?;
+    let backup = BufReader::new(File::open(backup_path).context("open repair backup")?);
+    let mut backup: BackupFile = serde_json::from_reader(backup).context("parse repair backup")?;
     ensure!(
         backup.version == BACKUP_VERSION,
         "unsupported repair backup version"
@@ -2609,20 +2606,28 @@ pub(crate) fn restore_backup(
         backup.serial == volume.boot.volume_serial && backup.bytes == volume.size(),
         "backup identity does not match source"
     );
-    for edit in backup.edits.iter().rev() {
-        target.file.seek(SeekFrom::Start(edit.offset))?;
-        let mut current = vec![0; edit.replacement.len()];
-        target.file.read_exact(&mut current)?;
+    validate_edits(&mut backup.edits)?;
+    let block = volume.device_block().max(1);
+    for edit in &backup.edits {
+        let len = edit.original.len();
+        ensure!(
+            edit.offset + len as u64 <= volume.size(),
+            "backup edit outside target"
+        );
+        let (start, current) = read_aligned(&mut target.file, edit.offset, len, block)?;
+        let offset = (edit.offset - start) as usize;
+        let current = &current[offset..offset + len];
         ensure!(
             current == edit.replacement || current == edit.original,
             "target bytes at {:#x} match neither original nor replacement",
             edit.offset
         );
-        if current != edit.original {
-            target.file.seek(SeekFrom::Start(edit.offset))?;
-            target.file.write_all(&edit.original)?;
-        }
     }
+    backup.edits.reverse();
+    for edit in &mut backup.edits {
+        std::mem::swap(&mut edit.original, &mut edit.replacement);
+    }
+    write_target_edits(&mut target.file, &backup.edits, block)?;
     #[cfg(target_os = "macos")]
     if target.claim.is_some() {
         crate::macos_disk::sync_device(&target.file)?;

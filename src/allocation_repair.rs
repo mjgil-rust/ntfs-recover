@@ -181,10 +181,35 @@ pub(crate) fn plan_bitmap_update(
             }
         }
     }
-    let edits = if changed == 0 {
-        Vec::new()
-    } else {
-        volume.plan_attr_bytes_edits(BITMAP_RECORD, ATTR_DATA, "", &updated)?
-    };
+    if changed == 0 {
+        return Ok((0, Vec::new()));
+    }
+    if !attr.header.non_resident {
+        return Ok((
+            changed,
+            volume.plan_attr_bytes_edits(BITMAP_RECORD, ATTR_DATA, "", &updated)?,
+        ));
+    }
+    // A single allocation bit can fall inside a very large mapped extent.
+    // Include only the changed bitmap clusters in the edit and its backup.
+    let stream = Stream::single(&record, attr, &volume.boot)?;
+    let cluster_size = volume.boot.cluster_size as usize;
+    let mut edits = Vec::new();
+    for (index, (before, after)) in original
+        .chunks(cluster_size)
+        .zip(updated.chunks(cluster_size))
+        .enumerate()
+    {
+        if before == after {
+            continue;
+        }
+        let logical = (index * cluster_size) as u64;
+        let mut cursor = 0;
+        for (offset, length) in volume.stream_ranges(&stream, logical, before.len())? {
+            let end = cursor + length;
+            edits.push((offset, before[cursor..end].to_vec(), after[cursor..end].to_vec()));
+            cursor = end;
+        }
+    }
     Ok((changed, edits))
 }
