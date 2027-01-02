@@ -71,7 +71,9 @@ def main():
         smoke(executable, tag)
 
     digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-    (dist / (name + ".sha256")).write_text(f"{digest}  {name}\n", encoding="ascii")
+    # Write bytes so Windows runners do not translate the newline to CRLF,
+    # which would break `sha256sum -c` / `shasum -c` on other platforms.
+    (dist / (name + ".sha256")).write_bytes(f"{digest}  {name}\n".encode("ascii"))
 
 
 if __name__ == "__main__":
