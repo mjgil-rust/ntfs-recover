@@ -203,10 +203,22 @@ jobs:
 
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+            fi
           else
             gh release create "$tag" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "$tag" \
               --generate-notes
+          fi
+
+          # The release must be publicly downloadable (install.sh and
+          # install.ps1 fetch /releases/latest/download/<asset>), so confirm
+          # it is no longer a draft before this job succeeds.
+          draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$draft" != "false" ]; then
+            echo "release $tag is still a draft after publishing (isDraft=$draft)" >&2
+            exit 1
           fi
