@@ -22,6 +22,39 @@ Each phase saves its state so the expensive scan doesn't need to be repeated. Sc
 
 ## Install
 
+### Prebuilt release binaries
+
+Every tagged release (`v*.*.*`) publishes native binaries for macOS, Linux, and Windows
+on both x86_64 and arm64:
+
+| Platform | Asset |
+| --- | --- |
+| macOS arm64 | `rust-ntfs-recover-aarch64-macos.tar.gz` |
+| macOS x86_64 | `rust-ntfs-recover-x86_64-macos.tar.gz` |
+| Linux arm64 | `rust-ntfs-recover-aarch64-linux.tar.gz` |
+| Linux x86_64 | `rust-ntfs-recover-x86_64-linux.tar.gz` |
+| Windows arm64 | `rust-ntfs-recover-aarch64-windows.zip` |
+| Windows x86_64 | `rust-ntfs-recover-x86_64-windows.zip` |
+
+Each asset has a matching `.sha256` file.
+
+Install with the script:
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/mjgil-rust/ntfs-recover/main/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/mjgil-rust/ntfs-recover/main/install.ps1 | iex
+```
+
+Both scripts verify the SHA-256 checksum and support `--version <version>` (or `-Version`),
+a custom install directory, and skipping PATH changes.
+
+### Build from source
+
 ```
 cargo build --release
 ```

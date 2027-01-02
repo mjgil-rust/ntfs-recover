@@ -1,6 +1,7 @@
 /target
 *_backup*
 *.rntfs
+/dist
 
 __pycache__/
 conformance-*.json

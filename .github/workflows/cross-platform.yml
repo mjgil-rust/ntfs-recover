@@ -1,0 +1,128 @@
+name: Cross-platform build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            file_kind: ELF
+
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            file_kind: ELF
+
+          - name: macOS arm64
+            runner: macos-26
+            target: aarch64-apple-darwin
+            file_kind: Mach-O
+
+          - name: macOS x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            file_kind: Mach-O
+
+          - name: Windows x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            file_kind: PE32
+
+          - name: Windows arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            file_kind: PE32
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.target }}
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Run tests
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify release binary platform
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rust-ntfs-recover"
+          test -f "$bin"
+          file "$bin"
+          case "${{ matrix.file_kind }}" in
+            Mach-O)
+              file "$bin" | grep -q 'Mach-O'
+              ;;
+            ELF)
+              file "$bin" | grep -q 'ELF'
+              ;;
+          esac
+
+      - name: Verify release binary platform (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/rust-ntfs-recover.exe"
+          if (!(Test-Path $bin)) { throw "missing $bin" }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bin))
+          if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "$bin is not a PE/Windows executable (missing MZ header)"
+          }
+
+      - name: Smoke test built binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rust-ntfs-recover"
+          "$bin" --version
+          "$bin" --help > /dev/null
+
+      - name: Smoke test built binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/rust-ntfs-recover.exe"
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { throw "$bin --version failed" }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "$bin --help failed" }
